@@ -75,6 +75,11 @@ _SECTION_RE = re.compile(r"^=+ (.+?) =+$")  # pytest: "===== FAILURES ====="
 _RESULT_LINE_RE = re.compile(r"\b\d+ (failed|passed|errors?|skipped)\b.* in [\d.]+s")
 _FAILURE_SECTIONS = {"FAILURES", "ERRORS"}
 _SUMMARY_SECTION = "short test summary info"
+# Passing tests are never part of the excerpt (parse_pytest_results reads them separately):
+# "-rA" summary lines ("PASSED tests/a.py::t") and "-v" progress lines ("tests/a.py::t PASSED").
+_PASSED_RE = re.compile(r"^PASSED |^\S+::\S.*? PASSED\b")
+MAX_LINE_CHARS = 300
+LINE_TRUNCATED_SUFFIX = " …[line truncated]"
 # "^\s*error:" catches pip's "error: subprocess-exited-with-error".
 _ERROR_RE = re.compile(r"\bFAILED\b|\bERROR\b|Error:|^\s*error:")
 
@@ -91,18 +96,26 @@ def extract_error_excerpt(step_lines: list[str], max_lines: int = 200) -> Excerp
     "short test summary info" section, the final "N failed, M passed" line, and
     any other line with FAILED / ERROR / Traceback / "Error:" (pip install errors
     included). A loose Traceback keeps its indented lines and the exception line.
-    Lines outside the failure blocks are deduplicated; blank runs are collapsed.
-    If more than ``max_lines`` remain, the start of the excerpt and the summary at
-    the end are kept, with one marker line saying how many lines were dropped.
+    PASSED lines are never kept. Lines outside the failure blocks are deduplicated;
+    blank runs are collapsed. A line longer than MAX_LINE_CHARS is cut to that
+    length, ending with LINE_TRUNCATED_SUFFIX. If more than ``max_lines`` remain,
+    the start of the excerpt and the summary at the end are kept, with one marker
+    line saying how many lines were dropped. ``truncated`` is True if any line or
+    any part of the excerpt was cut.
     """
     body: list[str] = []   # failure blocks and loose error lines, in log order
     tail: list[str] = []   # short test summary, result line, ##[error] lines
     seen: set[str] = set()
     section: str | None = None
     in_traceback = False
+    line_cut = False
 
     def add(line: str, *, dedupe: bool, to_tail: bool = False) -> None:
+        nonlocal line_cut
         target = tail if to_tail else body
+        if len(line) > MAX_LINE_CHARS:
+            line = line[: MAX_LINE_CHARS - len(LINE_TRUNCATED_SUFFIX)] + LINE_TRUNCATED_SUFFIX
+            line_cut = True
         key = line.strip()
         if not key:
             if target and target[-1].strip():
@@ -133,6 +146,8 @@ def extract_error_excerpt(step_lines: list[str], max_lines: int = 200) -> Excerp
         if section in _FAILURE_SECTIONS:
             add(line, dedupe=False)
             continue
+        if _PASSED_RE.match(line.strip()):
+            continue
         if section == _SUMMARY_SECTION:
             add(line, dedupe=True, to_tail=True)
             continue
@@ -153,7 +168,7 @@ def extract_error_excerpt(step_lines: list[str], max_lines: int = 200) -> Excerp
 
     lines = _trim_blanks(body) + _trim_blanks(tail)
     if len(lines) <= max_lines:
-        return Excerpt(lines, False)
+        return Excerpt(lines, line_cut)
 
     tail = _trim_blanks(tail)[: max_lines // 2]
     head_budget = max(0, max_lines - len(tail) - 1)

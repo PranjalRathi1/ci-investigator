@@ -177,6 +177,39 @@ def test_excerpt_is_capped_and_keeps_the_summary():
     assert any(line.startswith("... [") and "lines omitted" in line for line in excerpt.lines)
 
 
+def test_excerpt_never_contains_passed_lines():
+    lines = [
+        "tests/test_cart.py::test_subtotal PASSED                                  [ 25%]",
+        "=========================== short test summary info ============================",
+        "PASSED tests/test_error_handling.py::test_raises_ValueError",
+    ] + run_tests_step()
+    excerpt = extract_error_excerpt(lines)
+    assert not any("PASSED" in line for line in excerpt.lines), excerpt.lines
+    assert f"FAILED {FAILING_TEST} - AssertionError: assert Decimal('10.85') == Decimal('10.86')" in excerpt.lines
+    # The results parser still sees the passing tests.
+    outcomes = {r["test_id"]: r["outcome"] for r in parse_pytest_results(lines)}
+    assert outcomes["tests/test_cart.py::test_subtotal"] == "PASSED"
+    assert outcomes["tests/test_error_handling.py::test_raises_ValueError"] == "PASSED"
+
+
+def test_excerpt_caps_long_lines_at_300_chars():
+    long_line = "E   AssertionError: " + "x" * 1000
+    excerpt = extract_error_excerpt(["=== FAILURES ===", long_line, "ERROR: short", "ERROR: " + "y" * 400])
+    cut = [line for line in excerpt.lines if line.endswith(" …[line truncated]")]
+    assert len(cut) == 2
+    assert all(len(line) == 300 for line in cut)
+    assert cut[0].startswith("E   AssertionError: xxx")
+    assert "ERROR: short" in excerpt.lines
+    assert excerpt.truncated is True
+
+
+def test_excerpt_keeps_a_line_of_exactly_300_chars():
+    line = "ERROR: " + "z" * 293
+    assert len(line) == 300
+    excerpt = extract_error_excerpt([line])
+    assert excerpt.lines == [line] and excerpt.truncated is False
+
+
 # ------------------------------------------------------------ parse_pytest_results
 
 def test_parse_pytest_results_from_rA_summary():

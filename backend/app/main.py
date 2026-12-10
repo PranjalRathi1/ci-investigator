@@ -1,8 +1,7 @@
 """FastAPI app: create investigations, run the ingest in the background, stream events over SSE.
 
-Run from backend/:
-    python run_dev.py
-(it uses a SelectorEventLoop on Windows, which async psycopg needs).
+Local (from backend/): python run_dev.py   (uses a SelectorEventLoop on Windows, which async psycopg needs)
+Production (Render):   uvicorn app.main:app --host 0.0.0.0 --port $PORT
 """
 
 import asyncio
@@ -15,17 +14,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
-from app.config import get_settings
+from app.config import frontend_origins, get_settings
 from app.db import repo
 from app.db.pool import apply_schema, close_pool, open_pool
 from app.github.client import parse_run_url
-from app.pipeline.ingest import run_ingest
+from app.pipeline.ingest import STOPPED_MESSAGE, clear_stop_request, request_stop, run_ingest
 
 REQUIRED_SETTINGS = ("GITHUB_READ_TOKEN", "GITHUB_WRITE_TOKEN", "DEMO_REPO", "DATABASE_URL")
-DEFAULT_FRONTEND_ORIGIN = "http://localhost:3000"
 # 'interrupted' closes the stream too: nothing more will happen until a resume, which
 # the frontend offers. Without it the stream would poll forever.
 STREAM_CLOSE_STATUSES = {"completed", "failed", "stopped", "interrupted"}
+# Cancel answers 409 for these: there is nothing left to stop.
+FINISHED_STATUSES = {"completed", "failed", "interrupted"}
+CANCEL_WAIT_SECONDS = 10.0
 POLL_SECONDS = 1.0
 PING_SECONDS = 15
 
@@ -52,10 +53,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="CI Failure Investigator", lifespan=lifespan)
 
-_origins = [o.strip() for o in (get_settings().frontend_origin or DEFAULT_FRONTEND_ORIGIN).split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_origins,
+    allow_origins=frontend_origins(get_settings()),
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type", "Last-Event-ID"],
 )
@@ -95,6 +95,40 @@ async def get_investigation(investigation_id: uuid.UUID) -> dict:
     return inv
 
 
+@app.post("/investigations/{investigation_id}/cancel")
+async def cancel_investigation(investigation_id: uuid.UUID) -> dict:
+    """Stop a queued or running investigation. Idempotent; 409 if it already finished."""
+    inv = await repo.get_investigation(investigation_id)
+    if inv is None:
+        raise HTTPException(status_code=404, detail="Investigation not found.")
+    if inv["status"] == "stopped":
+        return {"id": investigation_id, "status": "stopped", "message": "Already stopped."}
+    if inv["status"] in FINISHED_STATUSES:
+        raise _already_finished(inv["status"])
+
+    task = _tasks.get(investigation_id)
+    if task is not None and not task.done():
+        request_stop(investigation_id)
+        task.cancel()  # run_ingest records the 'stopped' event and status
+        await asyncio.wait({task}, timeout=CANCEL_WAIT_SECONDS)
+        clear_stop_request(investigation_id)
+
+    # Fallback: a task cancelled before it started never runs its handler, and after a
+    # restart there is no task at all. Either way the status must not stay 'running'.
+    inv = await repo.get_investigation(investigation_id)
+    if inv["status"] in FINISHED_STATUSES:  # it finished before the stop landed
+        raise _already_finished(inv["status"])
+    if inv["status"] != "stopped":
+        await repo.append_event(investigation_id, "stopped", {"message": STOPPED_MESSAGE})
+        await repo.set_status(investigation_id, "stopped")
+    return {"id": investigation_id, "status": "stopped", "message": STOPPED_MESSAGE}
+
+
+def _already_finished(status: str) -> HTTPException:
+    return HTTPException(status_code=409,
+                         detail=f"This investigation has already finished (status: {status}); there is nothing to stop.")
+
+
 @app.get("/investigations/{investigation_id}/events")
 async def stream_events(investigation_id: uuid.UUID, request: Request,
                         after: int = Query(0, ge=0)) -> EventSourceResponse:
@@ -113,15 +147,23 @@ async def stream_events(investigation_id: uuid.UUID, request: Request,
 
 
 async def event_stream(investigation_id: uuid.UUID, last_seq: int):
-    """Yield SSE messages for events with seq > last_seq, polling until a closing status."""
+    """Yield SSE messages for events with seq > last_seq, polling until a closing status.
+
+    Every message is a default ("message") SSE event: id = seq, data = a JSON
+    envelope {seq, type, payload, created_at}. The type travels in the data, not
+    in the SSE event name, because a browser EventSource only delivers named
+    events to listeners registered for that exact name: an event type the
+    frontend does not know yet would be dropped silently.
+    """
     while True:
         # Status first, then events: the ingest appends its final event before it
         # sets a final status, so a closing status here means nothing is left unread.
         inv = await repo.get_investigation(investigation_id)
         for event in await repo.list_events_after(investigation_id, last_seq):
             last_seq = event["seq"]
-            yield {"id": str(event["seq"]), "event": event["type"],
-                   "data": json.dumps(event["payload"], default=str)}
+            envelope = {"seq": event["seq"], "type": event["type"], "payload": event["payload"],
+                        "created_at": event.get("created_at")}
+            yield {"id": str(event["seq"]), "data": json.dumps(envelope, default=str)}
         if inv is None or inv["status"] in STREAM_CLOSE_STATUSES:
             return
         await asyncio.sleep(POLL_SECONDS)

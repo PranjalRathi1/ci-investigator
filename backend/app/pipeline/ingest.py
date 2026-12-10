@@ -22,8 +22,27 @@ FAILED_CONCLUSIONS = {"failure", "timed_out"}
 EXCERPT_MAX_LINES = 200
 
 
+STOPPED_MESSAGE = "Stopped by the user."
+INTERRUPTED_MESSAGE = "The server stopped before the investigation finished."
+
+# Investigations whose task is being cancelled because the user pressed Stop (as
+# opposed to a server shutdown). Set by request_stop() just before task.cancel().
+_stop_requested: set[uuid.UUID] = set()
+
+
 class IngestError(Exception):
     """A readable reason the ingest could not continue."""
+
+
+def request_stop(investigation_id: uuid.UUID) -> None:
+    """Mark the next cancellation of this investigation's task as a user Stop."""
+    _stop_requested.add(investigation_id)
+
+
+def clear_stop_request(investigation_id: uuid.UUID) -> None:
+    """Forget a Stop request. Needed when the task was cancelled before it started,
+    because then run_ingest never runs and cannot clear the mark itself."""
+    _stop_requested.discard(investigation_id)
 
 
 def first_failed_step(job: Job) -> Step | None:
@@ -34,9 +53,12 @@ def first_failed_step(job: Job) -> Step | None:
 async def run_ingest(investigation_id: uuid.UUID) -> None:
     try:
         await _ingest(investigation_id)
-    except asyncio.CancelledError:  # server shutting down
-        await _finish_quietly(investigation_id, "interrupted", "error",
-                              "The server stopped before the investigation finished.")
+    except asyncio.CancelledError:
+        # Never leave the status on 'running': record why we stopped, then re-raise.
+        if investigation_id in _stop_requested:
+            await _finish_quietly(investigation_id, "stopped", "stopped", STOPPED_MESSAGE, error=None)
+        else:  # server shutting down
+            await _finish_quietly(investigation_id, "interrupted", "interrupted", INTERRUPTED_MESSAGE)
         raise
     except _EXPECTED_ERRORS as exc:
         log.warning("ingest %s failed: %s", investigation_id, _readable(exc))
@@ -44,6 +66,8 @@ async def run_ingest(investigation_id: uuid.UUID) -> None:
     except Exception as exc:
         log.exception("ingest %s failed", investigation_id)
         await _finish_quietly(investigation_id, "failed", "error", _readable(exc))
+    finally:
+        clear_stop_request(investigation_id)
 
 
 async def _ingest(investigation_id: uuid.UUID) -> None:
@@ -105,6 +129,9 @@ async def _ingest(investigation_id: uuid.UUID) -> None:
             if scoped and not step_lines:  # clock mismatch: better the whole log than nothing
                 step_lines = scope_to_step(log_text, None, None)
                 scoped = False
+            # Redact before the excerpt cuts long lines: a token cut in half would no
+            # longer match the redaction patterns.
+            step_lines = [redact(line) for line in step_lines]
             excerpt = extract_error_excerpt(step_lines, max_lines=EXCERPT_MAX_LINES)
             results = parse_pytest_results(step_lines)
             failing = [r["test_id"] for r in results if r["outcome"] in ("FAILED", "ERROR")]
@@ -128,11 +155,18 @@ async def _ingest(investigation_id: uuid.UUID) -> None:
     await repo.set_status(investigation_id, "completed")
 
 
-async def _finish_quietly(investigation_id: uuid.UUID, status: str, event_type: str, message: str) -> None:
-    """Record the end state; never raise (the DB itself may be the problem)."""
+_KEEP_MESSAGE = object()
+
+
+async def _finish_quietly(investigation_id: uuid.UUID, status: str, event_type: str, message: str,
+                          error: str | None | object = _KEEP_MESSAGE) -> None:
+    """Record the end state (event first, then status); never raise (the DB itself may be the problem).
+
+    The investigation's ``error`` column gets ``message`` unless ``error`` is given.
+    """
     try:
         await repo.append_event(investigation_id, event_type, {"message": message})
-        await repo.set_status(investigation_id, status, error=message)
+        await repo.set_status(investigation_id, status, error=message if error is _KEEP_MESSAGE else error)
     except Exception:
         log.exception("could not record %s for investigation %s", status, investigation_id)
 

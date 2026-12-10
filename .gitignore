@@ -5,3 +5,7 @@ __pycache__/
 node_modules/
 .next/
 .pytest_cache/
+
+# Impeccable review screenshots and Playwright logs (local only)
+.impeccable/review/
+.playwright-mcp/

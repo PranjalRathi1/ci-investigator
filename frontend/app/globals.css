@@ -1,0 +1,204 @@
+@import "tailwindcss";
+
+/*
+ * Design tokens: the only place colours, type and shape are defined (see DESIGN.md).
+ * Light and dark share token names and follow the OS setting.
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* neutrals: slightly cool, hue 250 */
+  --c-bg: oklch(0.99 0.002 250);
+  --c-panel: oklch(0.965 0.004 250);
+  --c-sunken: oklch(0.955 0.005 250);
+  --c-rule: oklch(0.88 0.006 250);
+  --c-rule-strong: oklch(0.62 0.01 250);
+  --c-ink: oklch(0.23 0.012 250);
+  --c-ink-2: oklch(0.44 0.012 250);
+  --c-ink-3: oklch(0.5 0.012 250);
+
+  /* the one accent: cobalt */
+  --c-accent: oklch(0.5 0.16 252);
+  --c-accent-hover: oklch(0.44 0.16 252);
+  --c-on-accent: oklch(0.99 0.002 250);
+
+  /* status: meaning only */
+  --c-fail: oklch(0.52 0.19 27);
+  --c-fail-bg: oklch(0.965 0.022 27);
+  --c-fail-rule: oklch(0.84 0.08 27);
+  --c-pass: oklch(0.5 0.13 150);
+  --c-pass-bg: oklch(0.965 0.025 150);
+  --c-pass-rule: oklch(0.84 0.08 150);
+  --c-warn: oklch(0.52 0.12 65);
+  --c-warn-bg: oklch(0.97 0.035 85);
+  --c-warn-rule: oklch(0.84 0.1 80);
+  --c-warn-lamp: oklch(0.74 0.16 70);
+  --c-info: oklch(0.44 0.012 250);
+  --c-info-bg: oklch(0.955 0.005 250);
+  --c-info-rule: oklch(0.8 0.008 250);
+  --c-info-lamp: oklch(0.62 0.012 250);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --c-bg: oklch(0.19 0.006 250);
+    --c-panel: oklch(0.225 0.008 250);
+    --c-sunken: oklch(0.165 0.006 250);
+    --c-rule: oklch(0.32 0.01 250);
+    --c-rule-strong: oklch(0.55 0.012 250);
+    --c-ink: oklch(0.94 0.005 250);
+    --c-ink-2: oklch(0.77 0.01 250);
+    --c-ink-3: oklch(0.7 0.01 250);
+
+    --c-accent: oklch(0.76 0.11 252);
+    --c-accent-hover: oklch(0.82 0.09 252);
+    --c-on-accent: oklch(0.17 0.01 250);
+
+    --c-fail: oklch(0.74 0.14 25);
+    --c-fail-bg: oklch(0.25 0.04 25);
+    --c-fail-rule: oklch(0.42 0.09 25);
+    --c-pass: oklch(0.77 0.13 150);
+    --c-pass-bg: oklch(0.24 0.035 150);
+    --c-pass-rule: oklch(0.42 0.08 150);
+    --c-warn: oklch(0.82 0.12 80);
+    --c-warn-bg: oklch(0.26 0.04 80);
+    --c-warn-rule: oklch(0.45 0.08 80);
+    --c-warn-lamp: oklch(0.8 0.15 75);
+    --c-info: oklch(0.77 0.01 250);
+    --c-info-bg: oklch(0.24 0.008 250);
+    --c-info-rule: oklch(0.4 0.01 250);
+    --c-info-lamp: oklch(0.66 0.01 250);
+  }
+}
+
+@theme inline {
+  /* Only our tokens: Tailwind's default palette is switched off. */
+  --color-*: initial;
+  --color-bg: var(--c-bg);
+  --color-panel: var(--c-panel);
+  --color-sunken: var(--c-sunken);
+  --color-rule: var(--c-rule);
+  --color-rule-strong: var(--c-rule-strong);
+  --color-ink: var(--c-ink);
+  --color-ink-2: var(--c-ink-2);
+  --color-ink-3: var(--c-ink-3);
+  --color-accent: var(--c-accent);
+  --color-accent-hover: var(--c-accent-hover);
+  --color-on-accent: var(--c-on-accent);
+  --color-fail: var(--c-fail);
+  --color-fail-bg: var(--c-fail-bg);
+  --color-fail-rule: var(--c-fail-rule);
+  --color-pass: var(--c-pass);
+  --color-pass-bg: var(--c-pass-bg);
+  --color-pass-rule: var(--c-pass-rule);
+  --color-warn: var(--c-warn);
+  --color-warn-bg: var(--c-warn-bg);
+  --color-warn-rule: var(--c-warn-rule);
+  --color-warn-lamp: var(--c-warn-lamp);
+  --color-info: var(--c-info);
+  --color-info-bg: var(--c-info-bg);
+  --color-info-rule: var(--c-info-rule);
+  --color-info-lamp: var(--c-info-lamp);
+
+  --font-sans: var(--font-archivo), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, "SFMono-Regular", Consolas, monospace;
+
+  /* fixed rem scale, ratio ~1.15-1.2 */
+  --text-legend: 0.75rem;
+  --text-legend--line-height: 1rem;
+  --text-mono-sm: 0.78125rem;
+  --text-mono-sm--line-height: 1.25rem;
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 0.875rem;
+  --text-base--line-height: 1.375rem;
+  --text-md: 1rem;
+  --text-md--line-height: 1.5rem;
+  --text-lg: 1.1875rem;
+  --text-lg--line-height: 1.625rem;
+  --text-xl: 1.4375rem;
+  --text-xl--line-height: 1.875rem;
+
+  --radius-sm: 3px;
+}
+
+/* Engraved panel legend: labels data, never sits above a heading. */
+@utility legend {
+  font-size: var(--text-legend);
+  line-height: var(--text-legend--line-height);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-variation-settings: "wdth" 87.5;
+  color: var(--c-ink-3);
+}
+
+@layer base {
+  html {
+    background: var(--c-bg);
+    color: var(--c-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    accent-color: var(--c-accent);
+    caret-color: var(--c-accent);
+    scrollbar-color: var(--c-rule-strong) var(--c-panel);
+  }
+
+  body {
+    font-size: var(--text-base);
+    line-height: var(--text-base--line-height);
+  }
+
+  ::selection {
+    background: color-mix(in oklch, var(--c-accent) 26%, transparent);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--c-accent);
+    outline-offset: 2px;
+  }
+
+  a {
+    text-underline-offset: 3px;
+    text-decoration-thickness: 1px;
+  }
+
+  code,
+  kbd,
+  pre,
+  samp {
+    font-family: var(--font-mono);
+  }
+
+  summary {
+    cursor: pointer;
+  }
+}
+
+/* The one motion that runs on its own: a live status lamp, slowly. */
+@keyframes lamp-live {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.lamp-live {
+  animation: lamp-live 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lamp-live {
+    animation: none;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0s !important;
+  }
+}

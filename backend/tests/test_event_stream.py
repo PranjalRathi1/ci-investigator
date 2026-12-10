@@ -1,23 +1,17 @@
 """Unit tests for the SSE event stream: replay and closing. No database: repo calls are faked."""
 
 import asyncio
-import importlib
+import json
 import uuid
 
 import pytest
 
-import app.config as config
-
 INV_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
 
 
-@pytest.fixture
-def main(monkeypatch, tmp_path):
-    # Importing app.main reads settings for CORS; never let a test read the real .env.
-    monkeypatch.setattr(config, "ENV_FILE", tmp_path / "missing.env")
-    module = importlib.import_module("app.main")
-    monkeypatch.setattr(module, "POLL_SECONDS", 0)
-    return module
+@pytest.fixture(autouse=True)
+def no_poll_delay(main, monkeypatch):
+    monkeypatch.setattr(main, "POLL_SECONDS", 0)
 
 
 def fake_repo(monkeypatch, main, statuses: list[str], events: list[dict]):
@@ -45,15 +39,23 @@ def collect(main, last_seq: int) -> list[dict]:
 
 
 def event(seq: int, type_: str) -> dict:
-    return {"seq": seq, "type": type_, "payload": {"n": seq}}
+    return {"seq": seq, "type": type_, "payload": {"n": seq}, "created_at": "2026-12-11T10:00:0%dZ" % seq}
+
+
+def envelope(message: dict) -> dict:
+    return json.loads(message["data"])
 
 
 @pytest.mark.parametrize("status", ["completed", "failed", "stopped", "interrupted"])
 def test_stream_sends_remaining_events_then_closes(monkeypatch, main, status):
     fake_repo(monkeypatch, main, [status], [event(1, "started"), event(2, "run_summary"), event(3, "error")])
     messages = collect(main, last_seq=1)
-    assert [(m["id"], m["event"]) for m in messages] == [("2", "run_summary"), ("3", "error")]
-    assert messages[0]["data"] == '{"n": 2}'
+    assert [(m["id"], envelope(m)["type"]) for m in messages] == [("2", "run_summary"), ("3", "error")]
+    assert envelope(messages[0]) == {"seq": 2, "type": "run_summary", "payload": {"n": 2},
+                                     "created_at": "2026-12-11T10:00:02Z"}
+    # No SSE event name: everything arrives as a default "message" event, so the
+    # browser delivers event types the frontend has never seen.
+    assert all("event" not in m for m in messages)
 
 
 def test_stream_closes_when_running_investigation_becomes_interrupted(monkeypatch, main):

@@ -37,10 +37,20 @@ class Settings(BaseModel):
 
 
 ALL_KEYS = tuple(name.upper() for name in Settings.model_fields)
+DEFAULT_FRONTEND_ORIGIN = "http://localhost:3000"
+
+
+def frontend_origins(settings: Settings) -> list[str]:
+    """CORS origins from FRONTEND_ORIGIN, a comma-separated list (trailing slashes dropped)."""
+    raw = settings.frontend_origin or DEFAULT_FRONTEND_ORIGIN
+    return [origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()]
 
 
 def get_settings(*required: str) -> Settings:
-    """Load settings from backend/.env (real environment variables win).
+    """Load settings from environment variables, plus backend/.env if it exists.
+
+    Real environment variables win over .env. In production (Render) there is no
+    .env file: everything comes from the environment.
 
     Every key named in ``required`` must be present and non-empty, otherwise a
     ConfigError names the missing keys. Values are never included in messages.
