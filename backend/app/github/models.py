@@ -39,6 +39,8 @@ class Step(BaseModel):
     number: int
     status: str | None = None
     conclusion: str | None = None
+    started_at: datetime | None = None  # used to scope the job log to this step
+    completed_at: datetime | None = None
 
 
 class Job(BaseModel):

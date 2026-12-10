@@ -33,6 +33,7 @@ class Settings(BaseModel):
     langfuse_public_key: SecretStr | None = None
     langfuse_secret_key: SecretStr | None = None
     langfuse_host: str | None = None
+    frontend_origin: str | None = None  # CORS; defaults to http://localhost:3000
 
 
 ALL_KEYS = tuple(name.upper() for name in Settings.model_fields)

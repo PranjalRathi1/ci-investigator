@@ -19,6 +19,11 @@ Code complete by 14 Dec 2026 evening (IST). 15 Dec is for the demo video only.
 ## Classifications
 regression | flaky | suspected_flaky | environment (out of scope) | insufficient_evidence.
 Confidence is set by deterministic rules in rules/evidence.py. The LLM can never raise it.
+- Classification is PER FAILING TEST, not per run. One run can contain a regression and a flaky failure at the same time (e.g. run #18). The report lists each failing test with its own classification, evidence and recommended action.
+
+## GitHub data gotchas
+- The workflow-runs list shows only the LATEST attempt's conclusion. A run that failed on attempt 1 and passed on attempt 2 appears as "success". For test history, any run with run_attempt > 1 must also have its earlier attempts fetched.
+- Raw job logs include setup and post-job cleanup noise. Always scope logs to the failed step.
 
 ## Agent tools (exposed via MCP, read-only)
 get_failed_run_summary, get_log_excerpt, compare_commits, get_file_snippet, get_test_history.
