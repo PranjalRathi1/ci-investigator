@@ -34,6 +34,7 @@ class Settings(BaseModel):
     langfuse_secret_key: SecretStr | None = None
     langfuse_host: str | None = None
     frontend_origin: str | None = None  # CORS; defaults to http://localhost:3000
+    mcp_internal_token: SecretStr | None = None  # bearer token for /mcp; see mcp_internal_token()
 
 
 ALL_KEYS = tuple(name.upper() for name in Settings.model_fields)
@@ -44,6 +45,28 @@ def frontend_origins(settings: Settings) -> list[str]:
     """CORS origins from FRONTEND_ORIGIN, a comma-separated list (trailing slashes dropped)."""
     raw = settings.frontend_origin or DEFAULT_FRONTEND_ORIGIN
     return [origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()]
+
+
+# Used only when MCP_INTERNAL_TOKEN is unset outside production. Never valid on Render.
+DEV_MCP_INTERNAL_TOKEN = "dev-mcp-token"
+
+
+def is_production() -> bool:
+    """True on Render, which sets RENDER=true in every service's environment."""
+    return os.environ.get("RENDER", "").strip().lower() == "true"
+
+
+def mcp_internal_token(settings: Settings) -> str:
+    """The bearer token /mcp requires: MCP_INTERNAL_TOKEN, or a dev default locally.
+
+    In production the variable is required: without it the app refuses to start,
+    so the tools can never be served behind a well-known token.
+    """
+    if settings.mcp_internal_token is not None:
+        return settings.mcp_internal_token.get_secret_value()
+    if is_production():
+        raise ConfigError("Missing required setting(s): MCP_INTERNAL_TOKEN (required in production).")
+    return DEV_MCP_INTERNAL_TOKEN
 
 
 def get_settings(*required: str) -> Settings:

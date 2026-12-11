@@ -69,6 +69,23 @@ def scope_to_step(log_text: str, step_started_at: datetime | str | None,
     return kept
 
 
+def step_log_lines(log_text: str, step_started_at: datetime | str | None,
+                   step_completed_at: datetime | str | None) -> tuple[list[str], bool]:
+    """(redacted lines of the step, scoped_to_step).
+
+    Falls back to the whole log when the step has no time bounds, or when the
+    window matches no line (clock mismatch: better the whole log than nothing).
+    Lines are redacted here, before anything cuts them: a token cut in half would
+    no longer match the redaction patterns.
+    """
+    scoped = step_started_at is not None or step_completed_at is not None
+    lines = scope_to_step(log_text, step_started_at, step_completed_at)
+    if scoped and not lines:
+        lines = scope_to_step(log_text, None, None)
+        scoped = False
+    return [redact(line) for line in lines], scoped
+
+
 # ------------------------------------------------------------------ excerpt
 
 _SECTION_RE = re.compile(r"^=+ (.+?) =+$")  # pytest: "===== FAILURES ====="
@@ -82,6 +99,13 @@ MAX_LINE_CHARS = 300
 LINE_TRUNCATED_SUFFIX = " …[line truncated]"
 # "^\s*error:" catches pip's "error: subprocess-exited-with-error".
 _ERROR_RE = re.compile(r"\bFAILED\b|\bERROR\b|Error:|^\s*error:")
+
+
+def cut_line(line: str) -> tuple[str, bool]:
+    """(line, was_cut): a line longer than MAX_LINE_CHARS ends with LINE_TRUNCATED_SUFFIX."""
+    if len(line) <= MAX_LINE_CHARS:
+        return line, False
+    return line[: MAX_LINE_CHARS - len(LINE_TRUNCATED_SUFFIX)] + LINE_TRUNCATED_SUFFIX, True
 
 
 class Excerpt(NamedTuple):
@@ -113,9 +137,8 @@ def extract_error_excerpt(step_lines: list[str], max_lines: int = 200) -> Excerp
     def add(line: str, *, dedupe: bool, to_tail: bool = False) -> None:
         nonlocal line_cut
         target = tail if to_tail else body
-        if len(line) > MAX_LINE_CHARS:
-            line = line[: MAX_LINE_CHARS - len(LINE_TRUNCATED_SUFFIX)] + LINE_TRUNCATED_SUFFIX
-            line_cut = True
+        line, was_cut = cut_line(line)
+        line_cut = line_cut or was_cut
         key = line.strip()
         if not key:
             if target and target[-1].strip():
@@ -175,6 +198,74 @@ def extract_error_excerpt(step_lines: list[str], max_lines: int = 200) -> Excerp
     head = lines[:head_budget]
     dropped = len(lines) - len(head) - len(tail)
     return Excerpt(head + [f"... [{dropped} lines omitted] ..."] + tail, True)
+
+
+# pytest block header inside FAILURES/ERRORS: "_____ TestCart.test_total[2-3] _____"
+_BLOCK_HEADER_RE = re.compile(r"^_{3,} (.+?) _{3,}$")
+_ERROR_BLOCK_RE = re.compile(r"^ERROR at (?:setup|teardown|call) of (.+)$")
+
+
+class FailureSection(NamedTuple):
+    block: list[str]          # the test's FAILURES/ERRORS block(s), header included
+    summary: list[str]        # its "FAILED <id> - ..." / "ERROR <id> - ..." short-summary line(s)
+
+
+def _block_names(test_id: str) -> tuple[str, str]:
+    """(file path, name as pytest prints it in a block header) for a node id."""
+    path, _, rest = test_id.partition("::")
+    return path, rest.replace("::", ".")
+
+
+def extract_test_section(step_lines: list[str], test_id: str) -> FailureSection:
+    """The lines that belong to one test: its failure block and its short-summary line.
+
+    pytest headers name the test without its file ("____ test_total ____", or
+    "____ ERROR at setup of test_total ____"; "____ ERROR collecting tests/a.py ____"
+    for a module id). When several blocks share that name, the ones that mention
+    the test's file are kept.
+    """
+    path, name = _block_names(test_id)
+    blocks: list[list[str]] = []
+    summary: list[str] = []
+    section: str | None = None
+    current: list[str] | None = None
+
+    for line in step_lines:
+        stripped = line.strip()
+        header = _SECTION_RE.match(stripped)
+        if header:
+            section = header.group(1).strip()
+            current = None
+            continue
+        if section in _FAILURE_SECTIONS:
+            block_header = _BLOCK_HEADER_RE.match(stripped)
+            if block_header:
+                title = block_header.group(1).strip()
+                if error_of := _ERROR_BLOCK_RE.match(title):
+                    title = error_of.group(1).strip()
+                matches = title == name if name else title == f"ERROR collecting {path}"
+                current = [line] if matches else None
+                if current is not None:
+                    blocks.append(current)
+            elif current is not None:
+                current.append(line)
+        elif section == _SUMMARY_SECTION:
+            for outcome in ("FAILED", "ERROR"):
+                prefix = f"{outcome} {test_id}"
+                if stripped == prefix or stripped.startswith(prefix + " - "):
+                    summary.append(stripped)
+
+    if len(blocks) > 1 and path:
+        with_path = [b for b in blocks if any(path in line for line in b)]
+        blocks = with_path or blocks
+    return FailureSection([line for block in blocks for line in _trim_blanks(block)], summary)
+
+
+def has_pytest_output(step_lines: list[str]) -> bool:
+    """True if pytest started in these lines (its session header, or any test outcome)."""
+    if any("test session starts" in line for line in step_lines):
+        return True
+    return bool(parse_pytest_results(step_lines))
 
 
 def _trim_blanks(lines: list[str]) -> list[str]:

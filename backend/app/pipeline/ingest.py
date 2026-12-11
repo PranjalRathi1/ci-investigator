@@ -13,7 +13,7 @@ import uuid
 from app.config import ConfigError, get_settings
 from app.db import repo
 from app.github.client import GitHubClient, GitHubError, parse_run_url
-from app.github.log_extract import extract_error_excerpt, parse_pytest_results, redact, scope_to_step
+from app.github.log_extract import extract_error_excerpt, parse_pytest_results, redact, step_log_lines
 from app.github.models import Job, Step
 
 log = logging.getLogger(__name__)
@@ -122,16 +122,9 @@ async def _ingest(investigation_id: uuid.UUID) -> None:
 
             # 4. log excerpt, scoped to the failed step by its time window
             log_text = await gh.get_job_logs(owner, repo_name, job.id)
-            started = step.started_at if step else None
-            completed = step.completed_at if step else None
-            scoped = started is not None or completed is not None
-            step_lines = scope_to_step(log_text, started, completed)
-            if scoped and not step_lines:  # clock mismatch: better the whole log than nothing
-                step_lines = scope_to_step(log_text, None, None)
-                scoped = False
-            # Redact before the excerpt cuts long lines: a token cut in half would no
-            # longer match the redaction patterns.
-            step_lines = [redact(line) for line in step_lines]
+            # Redacted, and whole-log fallback on a clock mismatch (see step_log_lines).
+            step_lines, scoped = step_log_lines(log_text, step.started_at if step else None,
+                                                step.completed_at if step else None)
             excerpt = extract_error_excerpt(step_lines, max_lines=EXCERPT_MAX_LINES)
             results = parse_pytest_results(step_lines)
             failing = [r["test_id"] for r in results if r["outcome"] in ("FAILED", "ERROR")]

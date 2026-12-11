@@ -296,6 +296,11 @@ class GitHubClient:
             resp = await self._request("GET", f"{base}/attempts/{int(attempt)}/jobs", params={"per_page": 100})
         return [Job.model_validate(job) for job in resp.json()["jobs"]]
 
+    async def get_job(self, owner: str, repo: str, job_id: int) -> Job:
+        """One job (with steps), any attempt."""
+        resp = await self._request("GET", f"{_repo_path(owner, repo)}/actions/jobs/{int(job_id)}")
+        return Job.model_validate(resp.json())
+
     async def get_job_logs(self, owner: str, repo: str, job_id: int) -> str:
         """Plain-text log of one job."""
         resp = await self._request("GET", f"{_repo_path(owner, repo)}/actions/jobs/{int(job_id)}/logs",

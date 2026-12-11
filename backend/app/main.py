@@ -1,4 +1,5 @@
 """FastAPI app: create investigations, run the ingest in the background, stream events over SSE.
+Also serves the read-only MCP tools at /mcp (bearer token required; see app/mcp_server/server.py).
 
 Local (from backend/): python run_dev.py   (uses a SelectorEventLoop on Windows, which async psycopg needs)
 Production (Render):   uvicorn app.main:app --host 0.0.0.0 --port $PORT
@@ -14,10 +15,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
-from app.config import frontend_origins, get_settings
+from app.config import frontend_origins, get_settings, mcp_internal_token
 from app.db import repo
 from app.db.pool import apply_schema, close_pool, open_pool
 from app.github.client import parse_run_url
+from app.mcp_server.server import create_mcp_server, mount_mcp
 from app.pipeline.ingest import STOPPED_MESSAGE, clear_stop_request, request_stop, run_ingest
 
 REQUIRED_SETTINGS = ("GITHUB_READ_TOKEN", "GITHUB_WRITE_TOKEN", "DEMO_REPO", "DATABASE_URL")
@@ -42,7 +44,8 @@ async def lifespan(app: FastAPI):
     await open_pool(settings.database_url.get_secret_value())
     try:
         await apply_schema()
-        yield
+        async with mcp_server.session_manager.run():
+            yield
     finally:
         tasks = list(_tasks.values())
         for task in tasks:
@@ -52,13 +55,20 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="CI Failure Investigator", lifespan=lifespan)
+_startup_settings = get_settings()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=frontend_origins(get_settings()),
+    allow_origins=frontend_origins(_startup_settings),
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type", "Last-Event-ID"],
 )
+
+
+# Read-only investigation tools for the agent. Fails at import on Render if
+# MCP_INTERNAL_TOKEN is missing, so the tools are never served behind the dev token.
+mcp_server = create_mcp_server()
+mount_mcp(app, mcp_server, mcp_internal_token(_startup_settings))
 
 
 class CreateInvestigation(BaseModel):

@@ -32,6 +32,7 @@ The backend reads its settings from environment variables. A `.env` file is opti
    | `DEMO_REPO` | `PranjalRathi1/ci-investigator-demo` |
    | `DATABASE_URL` | the Neon **direct** (non-pooled) connection string, ending in `?sslmode=require` |
    | `FRONTEND_ORIGIN` | `http://localhost:3000` for now; set to the Vercel URL in step 3 |
+   | `MCP_INTERNAL_TOKEN` | **required**: a long random string (`python -c "import secrets; print(secrets.token_urlsafe(32))"`). Guards `/mcp`; the app refuses to start on Render without it |
    | `OPENAI_API_KEY`, `OPENAI_MODEL`, `LANGFUSE_*` | optional for now; add them when the agent step needs them |
 
 4. **Create Web Service.** When the deploy is live, check it:
