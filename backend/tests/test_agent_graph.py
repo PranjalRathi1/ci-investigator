@@ -87,8 +87,10 @@ def test_model_context_is_small_and_the_prefix_is_stable(store):
     assert systems == {SYSTEM_PROMPT} and isinstance(agent_prompts[0][0], SystemMessage)
     for inv_id in (first, second):
         assert str(inv_id) not in SYSTEM_PROMPT
-    assert [c["max_tokens"] for c in h.script.calls[:5]] == [500, 500, 500, 500, 1200]
-    assert h.script.calls[5]["max_tokens"] == 600
+    limits = h.limits
+    assert [c["max_tokens"] for c in h.script.calls[:5]] == [limits.max_output_tokens_agent_step] * 4 + [
+        limits.max_output_tokens_diagnose]
+    assert h.script.calls[5]["max_tokens"] == limits.max_output_tokens_summary
 
 
 def test_tool_errors_go_back_to_the_model_and_the_graph_continues(store):

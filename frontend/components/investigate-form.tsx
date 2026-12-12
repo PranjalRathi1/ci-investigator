@@ -93,7 +93,7 @@ export function InvestigateForm() {
             </p>
           ) : health === "slow" ? (
             <Notice tone="info" live role="status">
-              Waking up the server (free hosting sleeps when idle) — this can take up to a minute…
+              Waking up the server (free hosting sleeps when idle): this can take up to a minute…
             </Notice>
           ) : health === "online" ? (
             <p className="flex items-center gap-2 text-sm text-ink-2">

@@ -133,8 +133,13 @@ def test_red_only_from_known_flaky_tests_offers_a_new_approved_rerun(store):
     assert write_kinds(h)[-1] == "rerun_failed_jobs"
     last = payload(store, inv_id, "verification_result")
     assert last["outcome"] == "verified_passed_on_rerun" and last["noise"] is True
-    assert outcome(store, inv_id)["outcome"] == "verified_fixed"
+    final = outcome(store, inv_id)
+    assert final["outcome"] == "verified_fixed"
     assert store.status(inv_id) == "completed"
+    # the final report ends on the final state (green), not on the flaky-noise step before it
+    assert final["detail"].endswith("so PR #1's checks are green")
+    assert payload(store, inv_id, "report")["plain_outcome"] == (
+        "Fix verified: PR #1's checks are green (the randomly failing check passed when re-run).")
 
 
 def test_still_failing_gets_a_second_patch_with_its_own_approval_then_hands_over(store):

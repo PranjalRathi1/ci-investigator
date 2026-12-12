@@ -3,6 +3,12 @@
 - GuardedChatOpenAI refuses to be constructed, and refuses every call, unless ALLOW_LIVE_LLM is
   exactly "true". Tests and local checks use a fake model (tests/fake_llm.py) instead.
 - The model name comes only from OPENAI_MODEL.
+- Every call role gets its own reasoning effort (REASONING_EFFORT_<ROLE>) and output cap. The model is a
+  reasoning model: its hidden reasoning tokens count against the same output cap as the answer, so a high
+  effort with a small cap can leave no visible text at all. "lowest" means the lowest level the model's
+  profile (shipped with langchain-openai) lists; a level the profile doesn't list is refused here, before
+  any request. langchain-openai sends the effort as `reasoning_effort` (Chat Completions) or
+  `reasoning: {"effort": ...}` (Responses API, used for the agent's tool calls).
 - The OpenAI SDK's own retries are off (max_retries=0); call_with_retry() retries at most twice,
   with exponential backoff, and only on timeouts, connection errors, 429 and 5xx. 400/401/403/404/422
   fail at once.
@@ -71,7 +77,39 @@ class GuardedChatOpenAI(ChatOpenAI):
 
 
 class ModelFactory(Protocol):
-    def __call__(self, role: str, max_tokens: int) -> BaseChatModel: ...
+    def __call__(self, role: str, max_tokens: int, reasoning_effort: str | None = None) -> BaseChatModel: ...
+
+
+# The openai SDK's ReasoningEffort values, least reasoning first. Not every model supports every value.
+EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+LOWEST = "lowest"
+# summary: it only rephrases a finished report. agent / diagnose / fix: low (the evidence rules, not the
+# model's confidence, decide the classification; the fix is checked by code and then by CI).
+DEFAULT_EFFORT = {"agent": "low", "diagnose": "low", "summary": LOWEST, "fix": "low"}
+# A model without a known profile: "lowest" falls back to the level most reasoning models accept.
+UNKNOWN_MODEL_LOWEST = "low"
+
+
+def configured_effort(role: str, settings) -> str:
+    """REASONING_EFFORT_<ROLE>, else the role's default: one of EFFORT_LEVELS or "lowest"."""
+    raw = getattr(settings, f"reasoning_effort_{role}", None) or DEFAULT_EFFORT[role]
+    value = raw.strip().lower()
+    if value != LOWEST and value not in EFFORT_LEVELS:
+        raise ConfigError(f"REASONING_EFFORT_{role.upper()} must be one of: {', '.join(EFFORT_LEVELS)}, {LOWEST}.")
+    return value
+
+
+def resolve_effort(requested: str, supported: list[str] | None, role: str = "") -> str:
+    """The level to send. ``supported``: the model profile's reasoning_effort_levels (None: unknown model)."""
+    if not supported:
+        return UNKNOWN_MODEL_LOWEST if requested == LOWEST else requested
+    if requested == LOWEST:
+        return min(supported, key=lambda level: EFFORT_LEVELS.index(level) if level in EFFORT_LEVELS else 99)
+    if requested not in supported:
+        setting = f"REASONING_EFFORT_{role.upper()}" if role else "The reasoning effort"
+        raise ConfigError(f"{setting}={requested} is not supported by this model; it supports: "
+                          f"{', '.join(supported)} (or {LOWEST}).")
+    return requested
 
 
 def openai_model_name() -> str:
@@ -79,21 +117,25 @@ def openai_model_name() -> str:
     return get_settings().openai_model or ""
 
 
-def make_chat_model(role: str, max_tokens: int) -> BaseChatModel:
-    """The live model for one role (agent / diagnose / summary) with its output cap."""
+def make_chat_model(role: str, max_tokens: int, reasoning_effort: str | None = None) -> BaseChatModel:
+    """The live model for one role (agent / diagnose / summary / fix) with its output cap and reasoning
+    effort (``reasoning_effort`` overrides the role's setting, e.g. "lowest" for the summary's retry)."""
     _require_live()
     settings = get_settings("OPENAI_API_KEY", "OPENAI_MODEL")
     if settings.openai_api_key is None:  # pragma: no cover - get_settings already checked
         raise ConfigError("Missing required setting(s): OPENAI_API_KEY")
-    return GuardedChatOpenAI(
+    requested = (reasoning_effort or configured_effort(role, settings)).strip().lower()
+    model = GuardedChatOpenAI(
         model=settings.openai_model,
         api_key=settings.openai_api_key,
-        max_tokens=max_tokens,  # sent as max_completion_tokens
+        max_tokens=max_tokens,  # sent as max_completion_tokens (Responses API: max_output_tokens)
         max_retries=0,  # call_with_retry() decides what is retried
         timeout=REQUEST_TIMEOUT_SECONDS,
         stream_usage=True,  # usage on the last streamed chunk too
         tags=[role],
     )
+    supported = (model.profile or {}).get("reasoning_effort_levels")
+    return model.model_copy(update={"reasoning_effort": resolve_effort(requested, supported, role)})
 
 
 def is_transient(exc: BaseException) -> bool:

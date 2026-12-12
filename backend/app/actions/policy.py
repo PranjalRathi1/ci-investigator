@@ -6,11 +6,14 @@
 - Else any flaky / suspected_flaky test in an actionable repo: ONE re-run of the failed jobs.
 - environment / insufficient_evidence: no action; the report says what a human should check.
 - Read-only repo: nothing is ever executed; a regression still gets a suggested patch.
+- A regression in a non-Python file gets no patch at all (the fix rules check Python with ast): the report
+  explains it and a person fixes it.
 """
 
 from collections.abc import Iterable
 
 FIXABLE_CONFIDENCE = ("high", "medium")
+NO_PATCH_FOR_LANGUAGE = "I can explain the failure but can't safely suggest a patch for this language yet."
 FLAKY_CLASSES = ("flaky", "suspected_flaky")
 
 # Verification outcomes
@@ -24,6 +27,10 @@ TIMEOUT = "timeout"
 SUCCESS_OUTCOMES = (VERIFIED_FIXED, VERIFIED_FIXED_FLAKY_NOISE, VERIFIED_PASSED_ON_RERUN)
 
 
+def is_python(path: str | None) -> bool:
+    return bool(path) and path.endswith((".py", ".pyi"))
+
+
 def _ids(findings: Iterable[dict]) -> list[str]:
     return [f["test_id"] for f in findings]
 
@@ -31,13 +38,24 @@ def _ids(findings: Iterable[dict]) -> list[str]:
 def propose(findings: list[dict], mode: str) -> dict:
     """The plan: {kind: fix_pr | rerun_failed_jobs | None, executable, tests, known_flaky, why, why_not,
     human_check}."""
-    regressions = [f for f in findings if f["classification"] == "regression"
-                   and f.get("confidence") in FIXABLE_CONFIDENCE]
+    fixable = [f for f in findings if f["classification"] == "regression" and f.get("confidence") in FIXABLE_CONFIDENCE]
+    # Patches are Python-only: the fix rules parse the patched file with Python's ast.
+    regressions = [f for f in fixable if is_python(f.get("suspected_file"))]
+    other_language = [f for f in fixable if not is_python(f.get("suspected_file"))]
     flaky = [f for f in findings if f["classification"] in FLAKY_CLASSES]
     unclear = [f for f in findings if f["classification"] in ("environment", "insufficient_evidence")]
     actionable = mode == "actionable"
     plan = {"kind": None, "executable": False, "tests": [], "known_flaky": _ids(flaky), "why": "", "why_not": "",
-            "human_check": [_human_check(f) for f in unclear]}
+            "human_check": [_human_check(f) for f in unclear], "no_patch": _ids(other_language)}
+    plan["human_check"] += [f"{f['test_id']}: {f.get('suspected_file') or 'the changed code'} changed since the last "
+                            "green run and broke it; fix it by hand (patches are suggested for Python only)"
+                            for f in other_language]
+    if other_language and not regressions:
+        plan["why"] = (f"{', '.join(_ids(other_language))} failed because of a code change since the last green run "
+                       f"(regression). {NO_PATCH_FOR_LANGUAGE}")
+        plan["why_not"] = ("No fix PR: the safety checks for a patch read Python only. No re-run: the regression "
+                           "would fail again, so the run would stay red.")
+        return plan
     if regressions:
         names = ", ".join(_ids(regressions))
         plan.update(kind="fix_pr", executable=actionable, tests=_ids(regressions))
@@ -65,6 +83,8 @@ def propose(findings: list[dict], mode: str) -> dict:
 
 def _human_check(finding: dict) -> str:
     if finding["classification"] == "environment":
+        if (finding.get("setup_fix") or {}).get("recommendation"):
+            return f"{finding['test_id']}: check the setup, not the code. {finding['setup_fix']['recommendation']}"
         failed = next((c["detail"] for c in finding.get("rule_checks") or [] if c["rule"].startswith("environment.")
                        and c["passed"]), "the setup step failed")
         return f"{finding['test_id']}: check the setup, not the code ({failed})"

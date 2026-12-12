@@ -110,14 +110,16 @@ async def replay_events(source_id: uuid.UUID, target_id: uuid.UUID, events: list
 # ---------------------------------------------------------------- budget and limits
 
 async def record_llm_usage(investigation_id: uuid.UUID, node: str, model: str, input_tokens: int,
-                           cached_input_tokens: int, output_tokens: int) -> None:
+                           cached_input_tokens: int, output_tokens: int, reasoning_tokens: int = 0) -> None:
+    """One LLM call's real usage. reasoning_tokens is the part of output_tokens the model spent reasoning."""
     async with get_pool().connection() as conn:
         await conn.execute(
             """
-            INSERT INTO llm_usage (investigation_id, node, model, input_tokens, cached_input_tokens, output_tokens)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            INSERT INTO llm_usage (investigation_id, node, model, input_tokens, cached_input_tokens, output_tokens,
+                                   reasoning_tokens)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             """,
-            (investigation_id, node, model, input_tokens, cached_input_tokens, output_tokens),
+            (investigation_id, node, model, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens),
         )
 
 

@@ -74,10 +74,12 @@ class FakeStore:
         self.events[target_id] = [{"seq": i, "type": t, "payload": p, "created_at": self.now()}
                                   for i, (t, p) in enumerate(events, 1)]
 
-    async def record_llm_usage(self, investigation_id, node, model, input_tokens, cached_input_tokens, output_tokens):
+    async def record_llm_usage(self, investigation_id, node, model, input_tokens, cached_input_tokens, output_tokens,
+                               reasoning_tokens=0):
         self.usage.append({"investigation_id": investigation_id, "node": node, "model": model,
                            "input_tokens": input_tokens, "cached_input_tokens": cached_input_tokens,
-                           "output_tokens": output_tokens, "created_at": self.now()})
+                           "output_tokens": output_tokens, "reasoning_tokens": reasoning_tokens,
+                           "created_at": self.now()})
 
     async def tokens_used_today(self):
         midnight = self.now().replace(hour=0, minute=0, second=0, microsecond=0)

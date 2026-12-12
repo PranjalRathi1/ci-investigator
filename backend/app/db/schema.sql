@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     output_tokens        integer     NOT NULL DEFAULT 0,
     created_at           timestamptz NOT NULL DEFAULT now()
 );
+-- Hidden reasoning tokens of the call (already counted in output_tokens).
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS reasoning_tokens integer NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS llm_usage_created_idx ON llm_usage (created_at);
 CREATE INDEX IF NOT EXISTS llm_usage_investigation_idx ON llm_usage (investigation_id);
 

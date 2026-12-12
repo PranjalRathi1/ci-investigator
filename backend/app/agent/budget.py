@@ -3,7 +3,11 @@
 - BEFORE every LLM call: estimate its cost (prompt chars / 4 + its max output tokens). If that would
   pass the per-investigation token budget, the call limit or today's global total, the call is not
   made (see check_call()).
-- AFTER every LLM call: the real usage from the response metadata goes into llm_usage (usage_from()).
+- AFTER every LLM call: the real usage from the response metadata goes into llm_usage (usage_from()),
+  reasoning tokens separately. OpenAI counts the hidden reasoning tokens in the output tokens, so they are
+  already inside every total and every limit; reasoning_tokens says how much of the output was reasoning.
+- Output caps are sized for a reasoning model: reasoning and the visible answer share one cap, so a cap that
+  only fits the answer can end a call with reasoning and no text (output_limit_note() says so).
 - POST /investigations: per-client limits (per hour, per day), today's global total, and at most N
   investigations running at once (admission in app/main.py).
 - The action stage: the diagnosis keeps FIX_STAGE_RESERVE_TOKENS back for the fix (generate_fix, one
@@ -25,14 +29,15 @@ class BudgetLimits:
     max_llm_calls_per_investigation: int = 10
     max_tool_calls_per_investigation: int = 10
     daily_token_limit: int = 500_000
-    max_output_tokens_agent_step: int = 500
-    max_output_tokens_diagnose: int = 1_200
-    max_output_tokens_summary: int = 600  # the overall summary + the plain "In simple terms" lines
+    # Output caps include the hidden reasoning tokens (see the module docstring).
+    max_output_tokens_agent_step: int = 1_000
+    max_output_tokens_diagnose: int = 2_500
+    max_output_tokens_summary: int = 1_500  # the overall summary + the plain "In simple terms" lines
     rate_limit_per_hour: int = 5
     rate_limit_per_day: int = 15
     max_concurrent_investigations: int = 2
     fix_stage_reserve_tokens: int = 20_000  # the diagnosis may use at most the rest
-    max_output_tokens_fix: int = 800
+    max_output_tokens_fix: int = 2_000
     max_actions_per_day: int = 10  # executed (approved) actions per UTC day, all clients together
     max_actions_per_ip_per_day: int = 3  # per client address, last 24 h
 
@@ -85,7 +90,7 @@ def fix_stage_limits(limits: "BudgetLimits") -> "BudgetLimits":
 
 def empty_usage() -> dict[str, Any]:
     return {"llm_calls": 0, "tool_calls": 0, "verifier_tool_calls": 0, "input_tokens": 0,
-            "cached_input_tokens": 0, "output_tokens": 0}
+            "cached_input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0}
 
 
 def estimate_tokens(prompt_chars: int, max_output_tokens: int) -> int:
@@ -115,19 +120,49 @@ def check_call(usage: dict, estimate: int, daily_used: int, limits: BudgetLimits
     return None
 
 
-def usage_from(message: Any, prompt_chars: int, output_chars: int) -> tuple[int, int, int]:
-    """(input, cached input, output) tokens from a response's usage_metadata (estimate if missing)."""
+def reasoning_tokens_of(message: Any) -> int:
+    """Hidden reasoning tokens of one response (usage_metadata.output_token_details.reasoning; both the Chat
+    Completions and the Responses API land there in langchain-openai). 0 if not reported."""
+    meta = getattr(message, "usage_metadata", None) or {}
+    return int((meta.get("output_token_details") or {}).get("reasoning") or 0)
+
+
+def usage_from(message: Any, prompt_chars: int, output_chars: int) -> tuple[int, int, int, int]:
+    """(input, cached input, output, reasoning) tokens from a response's usage_metadata (estimate if
+    missing). Output includes reasoning."""
     meta = getattr(message, "usage_metadata", None) or {}
     if not meta:
-        return prompt_chars // 4, 0, output_chars // 4
+        return prompt_chars // 4, 0, output_chars // 4, 0
     cached = (meta.get("input_token_details") or {}).get("cache_read") or 0
-    return int(meta.get("input_tokens") or 0), int(cached), int(meta.get("output_tokens") or 0)
+    return (int(meta.get("input_tokens") or 0), int(cached), int(meta.get("output_tokens") or 0),
+            reasoning_tokens_of(message))
 
 
-def add_usage(usage: dict, input_tokens: int, cached: int, output_tokens: int) -> dict:
+def add_usage(usage: dict, input_tokens: int, cached: int, output_tokens: int, reasoning: int = 0) -> dict:
     return {**usage, "llm_calls": usage["llm_calls"] + 1, "input_tokens": usage["input_tokens"] + input_tokens,
             "cached_input_tokens": usage["cached_input_tokens"] + cached,
-            "output_tokens": usage["output_tokens"] + output_tokens}
+            "output_tokens": usage["output_tokens"] + output_tokens,
+            "reasoning_tokens": usage.get("reasoning_tokens", 0) + reasoning}
+
+
+def hit_output_limit(message: Any) -> bool:
+    """True when the output cap ended the answer: finish_reason "length" (Chat Completions), or the
+    Responses API's incomplete/max_output_tokens, which langchain-openai normalizes to "length"."""
+    meta = getattr(message, "response_metadata", None) or {}
+    return "length" in (meta.get("normalized_finish_reason"), meta.get("finish_reason"))
+
+
+def output_limit_note(what: str, setting: str, cap: int, message: Any, text: str) -> str | None:
+    """The note for a call the output cap ended, else None. An empty answer means the hidden reasoning
+    took the whole cap, and the note says so in those words."""
+    if message is None or not hit_output_limit(message):
+        return None
+    reasoning = reasoning_tokens_of(message)
+    of_them = f", {reasoning} of them reasoning" if reasoning else ""
+    if not text.strip() and not getattr(message, "tool_calls", None):
+        return (f"The AI's {what} came back empty: reasoning used the whole output budget ({setting} = {cap} "
+                f"tokens{of_them}).")
+    return f"The AI's {what} hit the output limit ({setting} = {cap} tokens{of_them}) and was cut off."
 
 
 def estimated_cost_usd(usage: dict, prices: Prices | None) -> float | None:

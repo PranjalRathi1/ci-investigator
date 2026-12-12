@@ -5,8 +5,9 @@ evidence gate (facts it fetches itself), so neither pays twice for the same GitH
 
 Policy (what may be cached, and for how long):
 - get_failed_run_summary, compare_commits: a finished run never changes within one attempt, so the
-  key also carries the run's current attempt (one cheap GET of the run). No expiry. A run that is
-  still in progress is not cached.
+  key also carries the run's current attempt (one cheap GET of the run). No expiry, except a
+  compare_commits result that fell back to the default branch (that branch moves): 10 minutes. A run
+  that is still in progress is not cached.
 - get_log_excerpt: a job id belongs to one attempt, so its log is fixed once the job finished. No expiry.
 - get_file_snippet: only at a full 40-character commit SHA (a branch name moves). No expiry.
 - get_test_history: new runs change it, so 10 minutes.
@@ -27,7 +28,7 @@ from app.mcp_server.registry import TOOLS, GitHubFactory, run_tool
 log = logging.getLogger(__name__)
 
 # Bump when a tool's output format changes, so old cached results are ignored.
-TOOL_OUTPUT_VERSION = "2"  # 2: get_test_history lists changes_before_failures
+TOOL_OUTPUT_VERSION = "3"  # 2: get_test_history lists changes_before_failures; 3: compare fallback
 HISTORY_TTL_SECONDS = 600
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _RUN_SCOPED = {"get_failed_run_summary", "compare_commits"}
@@ -118,6 +119,12 @@ def _cacheable_result(name: str, text: str) -> bool:
         return False
 
 
+def _result_ttl(name: str, text: str, ttl: int | None) -> int | None:
+    if name == "compare_commits" and '"default_branch_comparison"' in text:
+        return HISTORY_TTL_SECONDS  # compared with the default branch, which moves
+    return ttl
+
+
 async def cached_run_tool(name: str, raw_args: dict, github_factory: GitHubFactory, log_cache: LogCache,
                           tool_cache: ToolCache | None) -> tuple[str, bool, bool]:
     """run_tool() through the cache. Returns (json_text, is_error, cache_hit). Never raises."""
@@ -134,5 +141,5 @@ async def cached_run_tool(name: str, raw_args: dict, github_factory: GitHubFacto
         return cached, False, True
     text, is_error = await run_tool(name, raw_args, github_factory, log_cache)
     if not is_error and _cacheable_result(name, text):
-        await tool_cache.put(key, name, text, ttl)
+        await tool_cache.put(key, name, text, _result_ttl(name, text, ttl))
     return text, is_error, False

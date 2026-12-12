@@ -148,6 +148,11 @@
 }
 
 @layer base {
+  html,
+  body {
+    overflow-x: clip; /* never a sideways scroll at 320px; clip, not hidden, so sticky still works */
+  }
+
   html {
     background: var(--c-bg);
     color: var(--c-ink);
@@ -188,6 +193,12 @@
   summary {
     cursor: pointer;
   }
+}
+
+/* The focus ring appears at once: controls transition their colours, never the outline's. Unlayered, so it
+   wins over Tailwind's transition-colors utility (which includes outline-color). */
+:focus-visible {
+  transition-property: color, background-color, border-color, text-decoration-color, fill, stroke;
 }
 
 /* The one motion that runs on its own: a live status lamp, slowly. */

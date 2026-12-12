@@ -572,7 +572,7 @@ def test_file_versions_are_read_whole_through_the_tool_cache():
         source = EvidenceSource(OWNER, REPO, [], fetch)
         out = [await compare_versions(source, "shop/n.py", base, head) for head in (doc, late, huge, missing)]
         out.append(await compare_versions(source, "shop/n.py", base, doc, status="added"))
-        source.attribute(f, 0)
+        source.attribute(f)  # every request here belongs to f
         first = list(hits)
         again = await compare_versions(EvidenceSource(OWNER, REPO, [], fetch), "shop/n.py", base, doc)
         return out, f.fetched_by_verifier, first, again
@@ -588,7 +588,7 @@ def test_file_versions_are_read_whole_through_the_tool_cache():
 
 def test_parallel_fetches_give_the_sequential_results_and_order():
     """The gate's fetches run up to 4 at a time; with random delays the facts, the finding and the order of
-    the fetches (which is the order of the verifier events) equal a strictly sequential run."""
+    the fetches (the order fetched_by_verifier lists them in) equal a strictly sequential run."""
     import random
 
     sha = "18" * 20

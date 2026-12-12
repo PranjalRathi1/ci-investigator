@@ -1,0 +1,8 @@
+### Overall summary
+Two tests failed. The cart tax test is a regression (high confidence) caused by a change to shop/pricing.py; recommended action: fix. The notification test is flaky (high confidence); recommended action: rerun.
+
+### In simple terms
+1. What broke: A cart worth 32.50 with 9% tax should cost 35.43, but now costs 35.42.
+   What to do: Restore the rounding in the tax calculation.
+2. What broke: The order confirmation sometimes isn't sent, by chance, even when nothing changed.
+   What to do: Run the tests again.

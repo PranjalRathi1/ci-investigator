@@ -27,7 +27,16 @@ from app.agent.runner import resume_investigation, run_investigation
 from app.mcp_server.log_cache import LogCache
 from app.mcp_server.server import create_mcp_server, mount_mcp
 from app.mcp_server.tool_cache import MemoryToolCache
-from tests.fake_github import OWNER, REPO, FakeGitHub, make_job, make_run, pytest_log, setup_failure_log
+from tests.fake_github import (
+    OWNER,
+    REPO,
+    FakeGitHub,
+    make_job,
+    make_run,
+    pytest_log,
+    setup_failure_log,
+    stamp,
+)
 
 TOKEN = "test-mcp-token"
 CART = "tests/test_cart.py::test_cart_total"
@@ -85,6 +94,42 @@ def setup_failure_github() -> FakeGitHub:
     fake.add_run(make_run(201, "4" * 40, "failure", 0), [make_job(2010, "failure", failed_step="Install")])
     fake.logs[2010] = setup_failure_log()
     return fake
+
+
+ENV_SHA, ENV_MAIN_SHA, ENV_RUN = "e" * 40, "a" * 40, 410
+ENV_RUN_URL = f"https://github.com/{OWNER}/{REPO}/actions/runs/{ENV_RUN}"
+ENV_JOB_SUBJECT = "job test (3.13): Install"
+# pip lists every version it found, oldest first: hundreds of them, so the line is far over the excerpt's
+# 300-character cut. The latest (9.2.0) sits at the very end.
+PYTEST_VERSIONS = [f"{a}.{b}.{c}" for a in range(2, 9) for b in range(4) for c in range(3)] + ["9.0.0", "9.1.0", "9.2.0"]
+PIP_ERROR = ("ERROR: Could not find a version that satisfies the requirement pytest==99.0.0 "
+             f"(from versions: {', '.join(PYTEST_VERSIONS)})")
+
+
+def env_failure_github() -> FakeGitHub:
+    """Shaped like the demo's env-failure run: branch env-failure, one commit "build: bump pytest" on top of main
+    that pins pytest==99.0.0 in requirements.txt; the job fails in its install step, before any test runs.
+    The branch has no green run, so the comparison falls back to the default branch (main)."""
+    fake = FakeGitHub()
+    fake.add_run(make_run(400, ENV_MAIN_SHA, "success", 0, title="Add cart"), [make_job(4000, "success")])
+    fake.add_run(make_run(ENV_RUN, ENV_SHA, "failure", 10, branch="env-failure", title="build: bump pytest"),
+                 [make_job(4100, "failure", failed_step="Install")])
+    fake.logs[4100] = stamp([(1, "Current runner version: '2.330.0'"), (6, "pip install -r requirements.txt"),
+                             (7, "Collecting pytest==99.0.0 (from -r requirements.txt (line 1))"),
+                             (8, PIP_ERROR), (8, "ERROR: No matching distribution found for pytest==99.0.0"),
+                             (9, "##[error]Process completed with exit code 1."), (41, "Post job cleanup.")])
+    fake.add_compare("main", ENV_SHA, [(ENV_SHA, "build: bump pytest")],
+                     [{"filename": "requirements.txt", "status": "modified", "additions": 1, "deletions": 1,
+                       "patch": "@@ -1,2 +1,2 @@\n-pytest==8.3.4\n+pytest==99.0.0\n requests==2.32.3"}])
+    fake.branches["env-failure"] = ENV_SHA
+    return fake
+
+
+def env_failure_diagnosis() -> list[dict]:
+    return [{"test_id": ENV_JOB_SUBJECT, "proposed_classification": "environment", "suspected_commit_sha": None,
+             "suspected_file": None, "suspected_lines": None,
+             "explanation": "pip could not install the pinned pytest version.", "evidence_used": ["compare_commits"],
+             "alternatives_considered": []}]
 
 
 def run18_agent_steps() -> list:

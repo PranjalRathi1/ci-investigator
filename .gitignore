@@ -9,3 +9,5 @@ node_modules/
 # Impeccable review screenshots and Playwright logs (local only)
 .impeccable/review/
 .playwright-mcp/
+
+.hallmark/

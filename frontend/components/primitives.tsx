@@ -46,6 +46,15 @@ export function RetryIcon() {
   );
 }
 
+/** A chevron without its own rotation (the caller turns it). */
+export function ChevronGlyph() {
+  return (
+    <Icon width="12" height="12">
+      <path d="m6 4 4 4-4 4" />
+    </Icon>
+  );
+}
+
 export function ChevronIcon() {
   return (
     <Icon width="12" height="12" className="transition-transform duration-150 group-open:rotate-90">

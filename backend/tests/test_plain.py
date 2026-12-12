@@ -1,11 +1,16 @@
 """'In simple terms': the plain summary (same LLM call as the overall summary), its project-context block,
 templates, the consistency check, and the plain outcome built only from verification results."""
 
+import asyncio
+import json
 import uuid
+from pathlib import Path
 
 import pytest
 
 from app.agent import plain
+from app.agent.graph import report_facts, template_summary
+from app.agent.prompts import summary_message
 from app.agent.budget import BudgetLimits
 from tests.agent_harness import (
     DEMO_CART,
@@ -149,7 +154,8 @@ def test_text_that_contradicts_the_classification_is_replaced_by_the_template(st
                                 "what_to_do": plain.TEMPLATES["regression"][1], "source": "template"}
     assert texts[NOTIFY]["source"] == "llm"  # the other test's text was fine
     notes = payload(store, inv_id, "diagnosis_report")["notes"]
-    assert any(DEMO_CART in n and "contradicts the classification (regression): 'randomly'" in n for n in notes)
+    assert any(DEMO_CART in n and "rule: contradicts the classification (regression); fragment: “The cart total "
+               "check fails randomly from time to time." in n for n in notes), notes
 
 
 def test_a_summary_without_the_plain_part_falls_back_to_templates(store):
@@ -163,8 +169,8 @@ def test_a_summary_without_the_plain_part_falls_back_to_templates(store):
     ("The total check is flaky. Run it again.", "regression", "contradicts"),
     ("A commit broke the total. Undo it.", "regression", "unexplained jargon"),
     ("A commit (a saved change to the code) broke the total. Undo it.", "regression", None),
-    ("The total is off by 7 cents. Fix it.", "regression", "numbers not in the report"),
-    ("shop/billing.py changed the total. Fix it.", "regression", "files not in the report"),
+    ("The total is off by 7 cents. Fix it.", "regression", "number not in the input: 7"),
+    ("shop/billing.py changed the total. Fix it.", "regression", "file not in the input: shop/billing.py"),
     ("word " * 46, "regression", "longer than 45 words"),
     ("The setup failed: a package couldn't be installed. Fix the setup.", "environment", None),
     ("A code change broke it. Undo that change.", "environment", "contradicts"),
@@ -178,7 +184,7 @@ def test_check_plain(text, classification, problem):
     if problem is None:
         assert problems == []
     else:
-        assert any(problem in p for p in problems), problems
+        assert any(problem in f"{rule}: {fragment}" for rule, fragment in problems), problems
 
 
 # ---------------------------------------------------------------- the plain outcome: only from verification
@@ -202,8 +208,7 @@ def test_plain_outcome_is_built_after_verification_and_never_replayed_from_the_c
     assert payload(store, first, "diagnosis_report").get("plain_outcome") is None  # not before verification
     decide(main, api, first, payload(store, first, "approval_requested")["action_id"])
     verified = payload(store, first, "verification_result")
-    sentence = ("The fix worked: “total with tax on half cent boundary” passes again when the tests run on the "
-                "proposed change. A person still decides whether to accept it.")
+    sentence = "Fix verified: PR #1's checks are green and “total with tax on half cent boundary” passes again."
     assert verified["outcome"] == "verified_fixed" and verified["plain_outcome"] == sentence
     assert payload(store, first, "report")["plain_outcome"] == sentence
     summary_calls = api.script.roles().count("summary")
@@ -220,10 +225,181 @@ def test_plain_outcome_sentences_follow_the_verification_only():
     v = {"outcome": "still_failing", "noise": False, "per_test_outcomes": [{"test_id": "t.py::test_tax_total"}]}
     assert plain.plain_outcome(v).startswith("The fix did not work: “tax total” still fails")
     rerun = {"outcome": "verified_passed_on_rerun", "noise": True, "per_test_outcomes": [{"test_id": "x::test_mail"}]}
-    fix = {"outcome": "verified_fixed_flaky_noise", "per_test_outcomes": [{"test_id": "t.py::test_tax_total"}]}
-    assert plain.plain_outcome(rerun, fix).startswith("The fix worked: “tax total” passes")
+    fix = {"outcome": "verified_fixed_flaky_noise", "per_test_outcomes": [{"test_id": "t.py::test_tax_total"}],
+           "pr_number": 2}
+    # the sentence ends on the final state (green), not on the step before it
+    assert plain.plain_outcome(rerun, fix) == ("Fix verified: PR #2's checks are green (the randomly failing check "
+                                               "passed when re-run).")
+    again = {**rerun, "outcome": "failed_again"}
+    assert plain.plain_outcome(again, fix).startswith("Fix verified: “tax total” passes in PR #2, but")
     for outcome in ("verified_fixed", "verified_fixed_flaky_noise", "still_failing", "new_failure",
                     "verified_passed_on_rerun", "failed_again", "timeout"):
         sentence = plain.plain_outcome({"outcome": outcome, "noise": False, "per_test_outcomes": []})
         assert not plain._JARGON.search(sentence)  # no jargon
         assert len(sentence.split()) <= plain.PLAIN_MAX_WORDS
+
+
+# ---------------------------------------------------------------- the live plain-text bug (A)
+
+FIXTURES = Path(__file__).parent / "fixtures"
+RUN18_FIXTURE = FIXTURES / "PranjalRathi1_ci-investigator-demo_48623161495.json"
+REAL_CART = "tests/test_cart.py::test_total_with_tax_on_half_cent_boundary"
+REAL_NOTIFY = "tests/test_notifications.py::test_order_confirmation_is_delivered"
+
+
+def run18_findings() -> list[dict]:
+    return [
+        {"test_id": REAL_CART, "kind": "test", "classification": "regression", "confidence": "high",
+         "recommended_action": "fix", "suspected_file": "shop/pricing.py", "suspected_lines": None,
+         "adjusted_reason": None},
+        {"test_id": REAL_NOTIFY, "kind": "test", "classification": "flaky", "confidence": "high",
+         "recommended_action": "rerun", "suspected_file": None, "suspected_lines": None, "adjusted_reason": None},
+    ]
+
+
+def run18_model_input(monkeypatch) -> str:
+    """The summary call's input for the REAL run #18: the report's facts + the project context built from the
+    recorded log excerpt and files (no README or repo description were recorded)."""
+    data = json.loads(RUN18_FIXTURE.read_text(encoding="utf-8"))
+    files = {(r["args"]["path"], r["args"]["ref"]): r["payload"]["untrusted_content"]["code"]
+             for r in data["tool_results"] if r["tool"] == "get_file_snippet" and r["ok"]}
+
+    async def file_text(_deps, _owner, _repo, path, ref):
+        code = files.get((path, ref))
+        return "\n".join(plain._NUMBERED.sub("", line, count=1) for line in code.splitlines()) if code else None
+
+    async def no_repo_info(*_args):
+        return None
+
+    monkeypatch.setattr(plain, "_file_text", file_text)
+    monkeypatch.setattr(plain, "repo_info", no_repo_info)
+    job = data["jobs"][0]
+    state = {"facts": {"owner": data["owner"], "repo": data["repo"], "run": {"head_sha": data["run"]["head_sha"]},
+                       "jobs": [{"job_id": job["job_id"], "excerpt_lines": job["excerpt_lines"]}]},
+             "subjects": [{"id": t, "job_id": job["job_id"]} for t in job["failing_tests"]],
+             "findings": run18_findings()}
+    context = asyncio.run(plain.project_context(state, None))
+    return summary_message(report_facts(run18_findings(), False), context)
+
+
+def test_the_real_run18_context_has_the_values_the_test_computed(monkeypatch):
+    """The live bug, part 1: the context showed the test's SOURCE line ("actual: cart.total(...)"), so 35.42 never
+    reached the model and any plain text quoting it was rejected as 'number not in the input'."""
+    data = json.loads(RUN18_FIXTURE.read_text(encoding="utf-8"))
+    lines = data["jobs"][0]["excerpt_lines"]
+    assert plain.expected_vs_actual(lines, REAL_CART) == "Expected: Decimal('35.43'); actual: Decimal('35.42')"
+    assert plain.expected_vs_actual(lines, REAL_NOTIFY) == "Expected: True; actual: False"
+    model_input = run18_model_input(monkeypatch)
+    for value in ("35.42", "35.43", "2.925", "32.50", "shop/pricing.py"):
+        assert value in model_input
+    assert len(model_input.split("\n\n", 1)[1]) <= plain.PROJECT_CONTEXT_MAX_CHARS
+
+
+@pytest.mark.parametrize("path", sorted((FIXTURES / "summary_outputs").glob("*.txt")), ids=lambda p: p.stem)
+def test_recorded_summary_answers(path, monkeypatch):
+    """Every recorded answer gives a non-empty summary, and per test the model's text or a note naming the rule."""
+    model_input = run18_model_input(monkeypatch)
+    text = path.read_text(encoding="utf-8")
+    summary, findings, notes = plain.read_answer(text, run18_findings(), model_input)
+    shown = summary or template_summary(findings)
+    assert shown.strip()
+    assert plain.PLAIN_MARKER.lower() not in shown.lower() and "**" not in shown
+    for finding in findings:
+        if finding["plain_summary"]["source"] == "template":
+            assert any(finding["test_id"] in n and "rule:" in n for n in notes), notes
+    if path.stem.startswith("variant_") and text.strip():  # the reconstructions are all valid answers
+        assert [f["plain_summary"]["source"] for f in findings] == ["llm", "llm"], notes
+        assert "35.42" in findings[0]["plain_summary"]["what_broke"]
+
+
+def test_marker_first_answer_used_to_give_an_empty_summary_and_templates(monkeypatch):
+    """The live symptom: with the marker first, the old split left nothing before it (empty summary), and the
+    old item regex let the last "What to do" swallow the summary after it (too long → template)."""
+    text = (FIXTURES / "summary_outputs" / "variant_marker_first.txt").read_text(encoding="utf-8")
+    summary, findings, notes = plain.read_answer(text, run18_findings(), run18_model_input(monkeypatch))
+    assert summary.startswith("Two tests failed.") and "IN SIMPLE TERMS" not in summary
+    assert any("taken from there" in n for n in notes)
+    assert findings[1]["plain_summary"] == {"what_broke": "The order confirmation check failed by chance; it is not "
+                                                          "caused by a code change.",
+                                            "what_to_do": "Run the tests again.", "source": "llm"}
+
+
+@pytest.mark.parametrize("marker", [
+    "=== IN SIMPLE TERMS ===", "**=== IN SIMPLE TERMS ===**", "=== In Simple Terms ===", "==  in simple terms  ==",
+    "### In simple terms", "**In simple terms**", "In simple terms:", "2. **In simple terms:**", "## IN SIMPLE TERMS",
+])
+def test_marker_variants(marker):
+    text = f"{SUMMARY}\n\n{marker}\n{PLAIN_OK}"
+    summary, plain_text, notes = plain.split_summary(text)
+    assert summary == SUMMARY and notes == []
+    assert set(plain.parse_plain(plain_text)) == {1, 2}
+
+
+def test_inline_marker_and_bold_labels():
+    text = (f"{SUMMARY} === IN SIMPLE TERMS === [1] **What broke:** The total is 35.42. **What to do:** Restore "
+            "the rounding. [2] What broke - It failed by chance. What to do - Run the tests again.")
+    summary, plain_text, _ = plain.split_summary(text)
+    assert summary == SUMMARY
+    assert plain.parse_plain(plain_text) == {1: ("The total is 35.42.", "Restore the rounding."),
+                                             2: ("It failed by chance.", "Run the tests again.")}
+
+
+def test_a_missing_marker_keeps_the_whole_answer_as_the_summary_and_notes_it():
+    text = f"### Summary\n{SUMMARY}\n\nThe cart total is now wrong; the e-mail check is random."
+    summary, findings, notes = plain.read_answer(text, run18_findings(), "")
+    assert summary == f"{SUMMARY}\n\nThe cart total is now wrong; the e-mail check is random."
+    assert [f["plain_summary"]["source"] for f in findings] == ["template", "template"]
+    assert any("rule: marker missing" in n for n in notes)
+    assert all(any(f["test_id"] in n and "rule: no plain part" in n for n in notes) for f in findings)
+
+
+def test_an_empty_answer_never_gives_an_empty_summary(store):
+    h = harness("")
+    inv_id = investigate(store, h)
+    report = payload(store, inv_id, "diagnosis_report")
+    assert report["summary"] and report["summary_source"] == "template"
+    assert any("the answer was empty" in n for n in report["notes"])
+    assert {t["source"] for t in plain_of(store, inv_id).values()} == {"template"}
+
+
+def test_an_answer_cut_off_by_the_output_limit_is_noted(store):
+    h = harness(f"{SUMMARY}\n{plain.PLAIN_MARKER}\n[1] What broke: The total", )
+    h.script.summary_finish = "length"
+    inv_id = investigate(store, h)
+    report = payload(store, inv_id, "diagnosis_report")
+    assert report["summary"] == SUMMARY
+    assert any("summary hit the output limit (MAX_OUTPUT_TOKENS_SUMMARY = 1500 tokens)" in n for n in report["notes"])
+    assert any(DEMO_CART in n and "rule: missing part; fragment: “What to do”" in n for n in report["notes"])
+
+
+def test_the_streamed_summary_never_shows_a_split_marker(store):
+    h = harness(f"{SUMMARY}\n\n**=== IN SIMPLE TERMS ===**\n{PLAIN_OK}")
+    inv_id = investigate(store, h)
+    streamed = "".join(p["text"] for p in store.payloads(inv_id, "report_delta"))
+    assert streamed == SUMMARY == payload(store, inv_id, "diagnosis_report")["summary"]
+
+
+@pytest.mark.parametrize("partial, safe", [
+    ("The total is wrong.\n**", "The total is wrong."),
+    ("The total is wrong.\n### In sim", "The total is wrong."),
+    ("The total is wrong. === IN SIMP", "The total is wrong."),
+    ("The total is wrong.\nIn the last", "The total is wrong.\nIn the last"),
+    ("The total is wrong.\n\n=== IN SIMPLE TERMS ===\n[1] What", "The total is wrong."),
+])
+def test_stream_safe_end(partial, safe):
+    assert partial[:plain.stream_safe_end(partial)] == safe
+
+
+@pytest.mark.parametrize("text, classification", [
+    ("It failed by chance, not because of a bug. Run the tests again.", "flaky"),
+    ("It is not caused by a code change. Run the tests again.", "flaky"),
+    ("This is not random: the rounding changed. Restore it.", "regression"),
+    ("Nothing to do with the setup. Restore the rounding.", "regression"),
+])
+def test_negated_words_do_not_contradict(text, classification):
+    what_broke, _, what_to_do = text.partition(". ")
+    assert plain.check_plain(what_broke + ".", what_to_do, classification, "") == []
+
+
+def test_and_or_and_fractions_are_not_file_names():
+    assert plain.check_plain("Half (1/2) a cent and/or more is lost.", "Restore it.", "regression", "1 2") == []

@@ -161,8 +161,38 @@ export interface FindingCard {
   adjustedReason: string | null;
   /** "In simple terms" for this test (from the report): the model's text or the template */
   plain: PlainText | null;
+  /** Environment failures: what in the setup broke, from the log and the diff (a recommendation only) */
+  setupFix: SetupFix | null;
   /** false while only the evidence check is in (the report adds links and the action) */
   final: boolean;
+}
+
+export interface SetupFix {
+  recommendation: string;
+  file: string | null;
+  line: string | null;
+  commitSha: string | null;
+  commitTitle: string | null;
+  comparedWith: string | null;
+  package: string | null;
+  requested: string | null;
+}
+
+function setupFix(value: unknown): SetupFix | null {
+  if (!value || typeof value !== "object") return null;
+  const v = value as Record<string, unknown>;
+  const recommendation = str(v.recommendation);
+  if (!recommendation) return null;
+  return {
+    recommendation,
+    file: str(v.file),
+    line: str(v.line),
+    commitSha: str(v.commit_sha),
+    commitTitle: str(v.commit_title),
+    comparedWith: str(v.compared_with),
+    package: str(v.package),
+    requested: str(v.requested),
+  };
 }
 
 export interface PlainText {
@@ -179,8 +209,11 @@ function plainText(value: unknown): PlainText | null {
   return whatBroke && whatToDo ? { whatBroke, whatToDo, source: v.source === "llm" ? "llm" : "template" } : null;
 }
 
-/** "tests/test_cart.py::test_total_with_tax[eu]" → "Total with tax". */
+/** "tests/test_cart.py::test_total_with_tax[eu]" → "Total with tax"; a failed job without tests
+ * ("job test (3.13): Install") → "The “Install” step". */
 export function humanTestName(testId: string): string {
+  const job = /^job .*: (.+)$/.exec(testId);
+  if (job && !testId.includes("::")) return `The “${job[1]}” step`;
   const name = (testId.split("::").pop() ?? testId).replace(/\[.*$/, "").replace(/^test_/, "").replaceAll("_", " ").trim();
   return name.charAt(0).toUpperCase() + name.slice(1);
 }
@@ -191,6 +224,8 @@ export interface UsageSummary {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+  /** The part of outputTokens the model spent on hidden reasoning (0 when not reported). */
+  reasoningTokens: number;
   costUsd: number | null;
 }
 
@@ -268,6 +303,7 @@ function cardFrom(p: Record<string, unknown>, final: boolean, explanation = ""):
     alternatives: alternatives(p.alternatives_considered),
     adjustedReason: str(p.adjusted_reason),
     plain: plainText(p.plain_summary),
+    setupFix: setupFix(p.setup_fix),
     final,
   };
 }
@@ -280,6 +316,7 @@ function usageFrom(value: unknown): UsageSummary {
     inputTokens: num(u.input_tokens),
     cachedInputTokens: num(u.cached_input_tokens),
     outputTokens: num(u.output_tokens),
+    reasoningTokens: num(u.reasoning_tokens),
     costUsd: typeof u.estimated_cost_usd === "number" ? u.estimated_cost_usd : null,
   };
 }
@@ -419,6 +456,8 @@ const RULE_LABELS: Record<string, string> = {
   "regression.stable_before_window": "Passed in 3+ runs in a row before the window",
   "regression.never_failed_before_window": "Never failed at or before the last green run", // rules v1
   "regression.suspected_commit_in_window (info)": "Suspected commit is in that window (info only)",
+  "environment.dependency_file_changed": "A dependency file changed",
+  "environment.pip_version_not_found": "pip found no such version",
 };
 
 export function ruleLabel(rule: string): string {
@@ -475,12 +514,14 @@ export function actionText(action: string): string {
   }
 }
 
-/** "N AI calls · N tool calls · ~X tokens · ~$Y" (cost only when prices are configured). */
+/** "N AI calls · N tool calls · ~X tokens (~R reasoning) · ~$Y": the reasoning part only when the model reported
+ * some (it is already inside the total), the cost only when prices are configured. */
 export function usageLine(usage: UsageSummary): string {
+  const reasoning = usage.reasoningTokens > 0 ? ` (~${usage.reasoningTokens.toLocaleString("en-US")} reasoning)` : "";
   const parts = [
     `${usage.llmCalls} AI ${usage.llmCalls === 1 ? "call" : "calls"}`,
     `${usage.toolCalls} tool ${usage.toolCalls === 1 ? "call" : "calls"}`,
-    `~${(usage.inputTokens + usage.outputTokens).toLocaleString("en-US")} tokens`,
+    `~${(usage.inputTokens + usage.outputTokens).toLocaleString("en-US")} tokens${reasoning}`,
   ];
   if (usage.costUsd === 0) parts.push("$0");
   else if (usage.costUsd !== null) parts.push(`~$${usage.costUsd.toFixed(usage.costUsd < 0.01 ? 4 : 2)}`);
@@ -506,6 +547,8 @@ export interface ValidationCheck {
 export interface ActionProposal {
   kind: ActionKind | null;
   executable: boolean;
+  /** regressions that get no patch (not Python: the safety checks read Python only) */
+  noPatch: string[];
   tests: string[];
   knownFlaky: string[];
   why: string;
@@ -567,6 +610,7 @@ export interface VerificationView {
   detail: string;
   runUrl: string | null;
   prUrl: string | null;
+  prNumber: number | null;
   perTest: { testId: string; outcome: string }[];
 }
 
@@ -581,6 +625,7 @@ export interface HandoverView {
 export interface ExecutedView {
   kind: ActionKind;
   prUrl: string | null;
+  prNumber: number | null;
   branch: string | null;
   runUrl: string | null;
   rerunAttempt: number | null;
@@ -646,6 +691,7 @@ export function deriveAction(events: InvestigationEvent[]): ActionState {
         state.proposal = {
           kind: actionKind(p.kind),
           executable: p.executable === true,
+          noPatch: strList(p.no_patch),
           tests: strList(p.tests),
           knownFlaky: strList(p.known_flaky),
           why: str(p.why) ?? "",
@@ -709,6 +755,7 @@ export function deriveAction(events: InvestigationEvent[]): ActionState {
         state.executed = {
           kind,
           prUrl: str(p.pr_url),
+          prNumber: numOrNull(p.pr_number),
           branch: str(p.branch),
           runUrl: str(p.run_url),
           rerunAttempt: numOrNull(p.rerun_attempt),
@@ -748,6 +795,7 @@ export function deriveAction(events: InvestigationEvent[]): ActionState {
           detail: str(p.detail) ?? "",
           runUrl: str(p.run_url),
           prUrl: str(p.pr_url),
+          prNumber: numOrNull(p.pr_number),
           perTest,
         });
         state.phase = "executing"; // what follows: a retry, a re-run offer, a handover or the report
@@ -779,14 +827,14 @@ export function deriveAction(events: InvestigationEvent[]): ActionState {
 /** How each verified outcome reads, and its colour. Success is only ever stated from CI's verification. */
 export const OUTCOME_DISPLAY: Record<string, { title: string; tone: "pass" | "warn" | "fail" | "info" }> = {
   verified_fixed: { title: "Verified by CI: the failing test now passes", tone: "pass" },
-  verified_fixed_flaky_noise: { title: "Fixed — CI red only due to known-flaky tests", tone: "warn" },
+  verified_fixed_flaky_noise: { title: "Fix verified; CI is red only because of a known-flaky test", tone: "warn" },
   still_failing: { title: "Still failing", tone: "fail" },
   new_failure: { title: "The fix caused a new failure", tone: "fail" },
   verified_passed_on_rerun: { title: "Verified by CI: passed on re-run", tone: "pass" },
   failed_again: { title: "Failed again on re-run", tone: "fail" },
   timeout: { title: "No CI result in time", tone: "warn" },
   handed_over: { title: "Handed over to a human", tone: "info" },
-  rejected_by_user: { title: "Rejected — nothing was executed", tone: "info" },
+  rejected_by_user: { title: "Rejected: nothing was executed", tone: "info" },
   suggested_patch: { title: "Suggested patch only (actions disabled for this repository)", tone: "info" },
   no_action: { title: "No automatic action", tone: "info" },
 };

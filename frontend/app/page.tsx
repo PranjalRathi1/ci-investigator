@@ -25,7 +25,7 @@ export default function HomePage() {
       <header className="max-w-[60ch]">
         <h1 className="text-xl font-semibold tracking-[-0.015em]">CI Failure Investigator</h1>
         <p className="mt-2 text-md text-pretty text-ink-2">
-          Paste a failed GitHub Actions run. The agent finds what broke, why, and what to do — and asks before acting.
+          Paste a failed GitHub Actions run. The agent finds what broke, why, and what to do, and asks before acting.
         </p>
       </header>
 

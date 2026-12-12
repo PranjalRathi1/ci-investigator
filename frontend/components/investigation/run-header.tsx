@@ -2,10 +2,9 @@
 
 import { useState, useTransition, type ReactNode } from "react";
 
-import { ExternalLink, StatusPill, StopIcon, buttonSecondary } from "@/components/primitives";
+import { ExternalLink, StopIcon, buttonSecondary } from "@/components/primitives";
 import { ApiError, cancelInvestigation, type InvestigationStatus, type Mode } from "@/lib/api";
-import { isLive, isStoppable } from "@/lib/events";
-import { STATUS_DISPLAY } from "@/lib/status";
+import { isStoppable } from "@/lib/events";
 
 export interface RunHeaderProps {
   investigationId: string;
@@ -14,15 +13,18 @@ export interface RunHeaderProps {
   runId: number;
   runUrl: string;
   branch: string | null;
-  sha: string | null;
   commitTitle: string | null;
   mode: Mode;
   status: InvestigationStatus;
 }
 
+/**
+ * Which run this is, in words: the commit title, repository and branch, and a link to the run. The status
+ * is NOT repeated here: the story's status line below is the one place it is stated. Commit SHA and run id
+ * are under "Technical details".
+ */
 export function RunHeader(props: RunHeaderProps) {
-  const { owner, repo, runId, runUrl, branch, sha, commitTitle, mode, status } = props;
-  const display = STATUS_DISPLAY[status];
+  const { owner, repo, runId, runUrl, branch, commitTitle, mode, status } = props;
 
   return (
     <div className="border-b border-rule bg-panel">
@@ -40,17 +42,8 @@ export function RunHeader(props: RunHeaderProps) {
                 <span className="font-mono text-mono-sm">{branch}</span>
               </Field>
             ) : null}
-            {sha ? (
-              <Field label="Commit">
-                <ExternalLink href={`https://github.com/${owner}/${repo}/commit/${sha}`} className="font-mono text-mono-sm">
-                  {sha.slice(0, 7)}
-                </ExternalLink>
-              </Field>
-            ) : null}
             <Field label="Run">
-              <ExternalLink href={runUrl} className="font-mono text-mono-sm tabular-nums">
-                {String(runId)}
-              </ExternalLink>
+              <ExternalLink href={runUrl}>View on GitHub</ExternalLink>
             </Field>
           </dl>
         </div>
@@ -60,9 +53,6 @@ export function RunHeader(props: RunHeaderProps) {
           <span className="inline-flex h-8 items-center rounded-sm bg-sunken px-2.5 text-sm text-ink-2">
             {mode === "actionable" ? "Actions enabled" : "Read-only"}
           </span>
-          <StatusPill tone={display.tone} live={isLive(status)}>
-            {display.label}
-          </StatusPill>
           {isStoppable(status) ? <StopControl investigationId={props.investigationId} /> : null}
         </div>
       </div>

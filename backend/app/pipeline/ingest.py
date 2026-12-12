@@ -98,8 +98,12 @@ def default_github() -> AbstractAsyncContextManager[GitHubClient]:
 
 
 async def ingest_run(investigation_id: uuid.UUID,
-                     github_factory: Callable[[], AbstractAsyncContextManager[Any]] = default_github) -> dict:
+                     github_factory: Callable[[], AbstractAsyncContextManager[Any]] = default_github,
+                     log_cache: Any = None) -> dict:
     """Emit started, run_summary, failed_step, log_excerpt and ingest_done; return the facts.
+
+    With ``log_cache`` (the tools' LogCache) the job logs it downloads are kept there, so the agent's and the
+    evidence gate's get_log_excerpt calls for the same job don't download them again.
 
     Sets the status to 'running' but never to a final status: the caller does that.
     """
@@ -154,7 +158,8 @@ async def ingest_run(investigation_id: uuid.UUID,
             })
 
             # 4. log excerpt, scoped to the failed step by its time window
-            log_text = await gh.get_job_logs(owner, repo_name, job.id)
+            log_text = (await log_cache.get(gh, owner, repo_name, job.id) if log_cache is not None
+                        else await gh.get_job_logs(owner, repo_name, job.id))
             # Redacted, and whole-log fallback on a clock mismatch (see step_log_lines).
             step_lines, scoped = step_log_lines(log_text, step.started_at if step else None,
                                                 step.completed_at if step else None)

@@ -209,8 +209,8 @@ function ToolResultContent({ event }: RowProps) {
       <p className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
         <span className="font-mono text-mono-sm text-ink-2">{str(p.tool) ?? "tool"}</span>
         {p.cache_hit === true ? (
-          <span className="rounded-sm border border-info-rule bg-info-bg px-1.5 text-legend font-semibold text-info uppercase">
-            cached
+          <span className="rounded-sm border border-info-rule bg-info-bg px-1.5 text-legend font-medium text-info">
+            Cached
           </span>
         ) : null}
         <span className={`min-w-0 [overflow-wrap:anywhere] ${ok ? "text-ink" : "text-warn"}`}>
@@ -308,7 +308,7 @@ export function RuleCheckList({ checks }: { checks: RuleCheck[] }) {
           <span className="min-w-0 [overflow-wrap:anywhere]">
             <span className="sr-only">{check.passed ? "Yes: " : "No: "}</span>
             {ruleLabel(check.rule)}
-            {check.detail ? <span className="text-ink-2"> — {check.detail}</span> : null}
+            {check.detail ? <span className="text-ink-2">: {check.detail}</span> : null}
           </span>
         </li>
       ))}
@@ -361,6 +361,7 @@ function ReportContent({ event }: RowProps) {
     inputTokens: n(usage.input_tokens),
     cachedInputTokens: n(usage.cached_input_tokens),
     outputTokens: n(usage.output_tokens),
+    reasoningTokens: n(usage.reasoning_tokens),
     costUsd: typeof usage.estimated_cost_usd === "number" ? usage.estimated_cost_usd : null,
   });
   const verified = p.verified_outcome && typeof p.verified_outcome === "object"
@@ -372,7 +373,7 @@ function ReportContent({ event }: RowProps) {
       {outcome ? (
         <p>
           <span className="font-medium">{outcomeDisplay(outcome).title}</span>
-          {str(verified?.detail) ? <span className="text-ink-2"> — {str(verified?.detail)}</span> : null}
+          {str(verified?.detail) ? <span className="text-ink-2">: {str(verified?.detail)}</span> : null}
         </p>
       ) : null}
       <p className="whitespace-pre-wrap">{str(p.summary) ?? ""}</p>
@@ -521,7 +522,7 @@ function CiStatusContent({ event }: RowProps) {
     <p className="flex flex-wrap items-baseline gap-x-2">
       <span>
         CI {status === "completed" ? `completed: ${str(p.conclusion) ?? "no conclusion"}` : status.replaceAll("_", " ")}
-        {str(p.detail) ? <span className="text-ink-2"> — {str(p.detail)}</span> : null}
+        {str(p.detail) ? <span className="text-ink-2">: {str(p.detail)}</span> : null}
       </span>
       {runUrl ? (
         <ExternalLink href={runUrl} className="text-sm">
@@ -542,7 +543,7 @@ function VerificationResultContent({ event }: RowProps) {
         <span className={`font-medium ${display.tone === "pass" ? "text-pass" : display.tone === "fail" ? "text-fail" : display.tone === "warn" ? "text-warn" : ""}`}>
           {display.title}
         </span>
-        {str(p.detail) ? <span className="text-ink-2"> — {str(p.detail)}</span> : null}
+        {str(p.detail) ? <span className="text-ink-2">: {str(p.detail)}</span> : null}
       </p>
       {tests.length > 0 ? (
         <ul aria-label="Per-test outcomes" className="flex flex-col gap-0.5 text-sm">
@@ -590,7 +591,7 @@ function CacheHitContent({ event }: RowProps) {
 
 export function cacheHitText(cachedAt: string | null): string {
   const when = formatDateTime(cachedAt);
-  return `Same run, nothing changed since ${when || "the last investigation"} — showing the previous result (no new AI cost).`;
+  return `Same run, nothing changed since ${when || "the last investigation"}, so this is the previous result (no new AI cost).`;
 }
 
 function BudgetLimitedContent({ event }: RowProps) {

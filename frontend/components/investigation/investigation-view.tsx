@@ -2,16 +2,11 @@
 
 import { useEffect, useState, useTransition } from "react";
 
-import { FindingsPanel } from "@/components/investigation/findings-panel";
+import { FindingsPanel, TechnicalDetails } from "@/components/investigation/findings-panel";
 import { InvestigationSkeleton, NotFoundState, UnreachableState } from "@/components/investigation/page-states";
 import { RunHeader } from "@/components/investigation/run-header";
-import {
-  TimelineRow,
-  TimelineSkeleton,
-  cacheHitText,
-  eventLabel,
-  type RowContext,
-} from "@/components/investigation/timeline";
+import { Story } from "@/components/investigation/story";
+import { TimelineRow, TimelineSkeleton, cacheHitText, type RowContext } from "@/components/investigation/timeline";
 import {
   useEventStream,
   useInvestigation,
@@ -49,7 +44,8 @@ export function InvestigationView({ id }: { id: string }) {
   );
 }
 
-function InvestigationScreen({
+/** The whole page for one investigation, from its events (exported for the render tests). */
+export function InvestigationScreen({
   investigation,
   events,
   connection,
@@ -67,8 +63,8 @@ function InvestigationScreen({
   const ended = hasEnded(events);
   const noEvents = events.length === 0;
   const slowStart = useAfterDelay(noEvents, SLOW_START_MS) && noEvents;
-  const latest = events[events.length - 1];
   const rows = collapseSummaryDeltas(events);
+  const runUrl = str(summary.html_url) ?? investigation.run_url;
   const context: RowContext = {
     runUrl: investigation.run_url,
     owner: investigation.owner,
@@ -82,91 +78,99 @@ function InvestigationScreen({
         owner={investigation.owner}
         repo={investigation.repo}
         runId={investigation.run_id}
-        runUrl={str(summary.html_url) ?? investigation.run_url}
+        runUrl={runUrl}
         branch={str(summary.head_branch)}
-        sha={str(summary.head_sha)}
         commitTitle={str(summary.commit_title)}
         mode={investigation.mode}
         status={status}
       />
 
-      {/* Findings come first in the DOM and on small screens; on desktop they sit in a sticky right column. */}
-      <div className="mx-auto grid w-full max-w-[80rem] items-start gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_24rem] lg:gap-8">
-        <aside className="lg:sticky lg:top-6 lg:col-start-2 lg:row-start-1">
-          <FindingsPanel investigationId={investigation.id} status={status} findings={findings} action={action} />
-        </aside>
-
-        <section aria-labelledby="timeline-heading" className="min-w-0 lg:col-start-1 lg:row-start-1">
-          <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-            <h2 id="timeline-heading" className="text-lg font-semibold">
-              Investigation timeline
-            </h2>
-            <p className="text-sm text-ink-2">Times in your local time zone</p>
-          </div>
-
+      <div className="mx-auto flex w-full max-w-[80rem] flex-col gap-8 px-4 py-6 sm:px-6 lg:py-8">
+        {/* The plain story: a reading column. */}
+        <div className="flex max-w-[40rem] flex-col gap-3">
           {!ended && connection === "reconnecting" ? (
-            <div className="mb-3">
-              <Notice tone="info" live role="status">
-                Reconnecting…
-              </Notice>
-            </div>
+            <Notice tone="info" live role="status">
+              Reconnecting…
+            </Notice>
           ) : null}
           {!ended && connection === "failed" ? (
-            <div className="mb-3">
-              <Notice tone="warn" role="alert">
-                <span className="flex flex-wrap items-center gap-3">
-                  Live updates stopped: the server refused the event stream.
-                  <button type="button" onClick={onReconnect} className={buttonSecondary}>
-                    Reconnect
-                  </button>
-                </span>
-              </Notice>
-            </div>
+            <Notice tone="warn" role="alert">
+              <span className="flex flex-wrap items-center gap-3">
+                Live updates stopped: the server refused the event stream.
+                <button type="button" onClick={onReconnect} className={buttonSecondary}>
+                  Reconnect
+                </button>
+              </span>
+            </Notice>
           ) : null}
-
           {status === "interrupted" && ended ? (
-            <div className="mb-3">
-              <ResumeControl investigationId={investigation.id} onResumed={onReconnect} />
-            </div>
+            <ResumeControl investigationId={investigation.id} onResumed={onReconnect} />
           ) : null}
-
           {findings.cacheHit ? (
-            <div className="mb-3">
-              <Notice tone="info" role="status">
-                {cacheHitText(findings.cacheHit.cachedAt)}
-              </Notice>
-            </div>
+            <Notice tone="info" role="status">
+              {cacheHitText(findings.cacheHit.cachedAt)}
+            </Notice>
           ) : null}
-
           {slowStart ? (
-            <div className="mb-3">
-              <Notice tone="info" live role="status">
-                Waiting for the first event. If the server was asleep (free hosting sleeps when idle), this can take up
-                to a minute…
-              </Notice>
-            </div>
+            <Notice tone="info" live role="status">
+              Waiting for the first event. If the server was asleep (free hosting sleeps when idle), this can take up
+              to a minute…
+            </Notice>
           ) : null}
 
-          {/* Announces each new event to screen readers without re-reading the whole timeline. */}
-          <p aria-live="polite" className="sr-only">
-            {latest ? `Event ${latest.seq}: ${eventLabel(latest.type)}` : ""}
-          </p>
+          <Story
+            investigationId={investigation.id}
+            status={status}
+            events={events}
+            findings={findings}
+            action={action}
+          />
+        </div>
 
-          <div className="rounded-sm border border-rule">
-            {noEvents ? (
-              <div aria-busy="true">
-                <p className="sr-only">Waiting for the first event…</p>
-                <TimelineSkeleton />
-              </div>
-            ) : (
-              <ol aria-label="Events">
-                {rows.map((event) => (
-                  <TimelineRow key={event.seq} event={event} context={context} />
-                ))}
-              </ol>
-            )}
-          </div>
-        </section>
+        <div className="border-t border-rule pt-5">
+          <TechnicalDetails>
+            {/* Findings first in the DOM and on small screens; on desktop they sit in a sticky right column. */}
+            <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_24rem] lg:gap-8">
+              <aside className="lg:sticky lg:top-6 lg:col-start-2 lg:row-start-1 lg:max-h-[calc(100dvh-3rem)] lg:overflow-y-auto lg:overscroll-contain">
+                <FindingsPanel
+                  findings={findings}
+                  action={action}
+                  run={{
+                    owner: investigation.owner,
+                    repo: investigation.repo,
+                    runId: investigation.run_id,
+                    runUrl,
+                    sha: str(summary.head_sha),
+                    commitTitle: str(summary.commit_title),
+                  }}
+                />
+              </aside>
+
+              <section aria-labelledby="timeline-heading" className="min-w-0 lg:col-start-1 lg:row-start-1">
+                <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                  <h3 id="timeline-heading" className="text-lg font-semibold">
+                    Investigation timeline
+                  </h3>
+                  <p className="text-sm text-ink-2">Times in your local time zone</p>
+                </div>
+                <div className="rounded-sm border border-rule">
+                  {noEvents ? (
+                    <div aria-busy="true">
+                      <p className="sr-only">Waiting for the first event…</p>
+                      <TimelineSkeleton />
+                    </div>
+                  ) : (
+                    <ol aria-label="Events">
+                      {rows.map((event) => (
+                        <TimelineRow key={event.seq} event={event} context={context} />
+                      ))}
+                    </ol>
+                  )}
+                </div>
+              </section>
+            </div>
+          </TechnicalDetails>
+        </div>
       </div>
     </div>
   );

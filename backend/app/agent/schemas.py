@@ -127,6 +127,20 @@ class PlainSummary(BaseModel):
     source: Literal["llm", "template"]
 
 
+class SetupFix(BaseModel):
+    """For an environment failure: what in the setup broke, from the log and the diff only (never guessed).
+    Always a recommendation: environment failures get no automatic fix."""
+    file: str | None = None  # the dependency file that changed (requirements*.txt, pyproject.toml, …)
+    line: str | None = None  # the line added to it
+    commit_sha: str | None = None
+    commit_title: str | None = None
+    compared_with: str | None = None  # e.g. "compared with main (this branch has no passing run)"
+    package: str | None = None  # from pip's "Could not find a version" error
+    requested: str | None = None  # e.g. "==99.0.0"
+    latest: str | None = None  # the latest version listed in that same error line
+    recommendation: str
+
+
 class Finding(BaseModel):
     test_id: str
     kind: Literal["test", "job"]
@@ -146,6 +160,7 @@ class Finding(BaseModel):
     adjusted_reason: str | None = None  # "Adjusted by evidence rules because …"
     fetched_by_verifier: list[str] = []
     plain_summary: PlainSummary | None = None
+    setup_fix: SetupFix | None = None  # environment only
 
 
 class Usage(BaseModel):
@@ -155,6 +170,7 @@ class Usage(BaseModel):
     input_tokens: int
     cached_input_tokens: int
     output_tokens: int
+    reasoning_tokens: int = 0  # part of output_tokens: the model's hidden reasoning
     estimated_cost_usd: float | None
     budget_limited: bool
     budget_reason: str | None = None

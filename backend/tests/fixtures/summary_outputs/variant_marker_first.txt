@@ -1,0 +1,5 @@
+=== IN SIMPLE TERMS ===
+[1] What broke: The shop's checkout total with 9% sales tax now comes out as 35.42 instead of 35.43, because the 2.925 of tax is no longer rounded up. What to do: Put the rounding back in the tax calculation.
+[2] What broke: The order confirmation check failed by chance; it is not caused by a code change. What to do: Run the tests again.
+
+Summary: Two tests failed. tests/test_cart.py::test_total_with_tax_on_half_cent_boundary is a regression (high confidence): shop/pricing.py changed since the last green run, so the recommended action is a fix. tests/test_notifications.py::test_order_confirmation_is_delivered is flaky (high confidence): it passed and failed on the same commit, so the recommended action is a re-run.

@@ -193,7 +193,9 @@ def add_action_stage(graph: Any, deps: Any, emit: Emit, record: Record) -> None:
             usage = await record(state, "fix", usage, raw, prompt_chars, len(str(raw.content)))
             proposal = result.get("parsed")
             if proposal is None:
-                failure = "the AI's answer did not match the fix schema"
+                failure = (b.output_limit_note("fix", "MAX_OUTPUT_TOKENS_FIX", limits.max_output_tokens_fix, raw,
+                                               str(raw.content or ""))
+                           or "the AI's answer did not match the fix schema")
 
         edits = [e.model_dump() for e in proposal.edits] if proposal else []
         originals: dict[str, str | None] = dict(inputs["files"])
@@ -385,7 +387,7 @@ def add_action_stage(graph: Any, deps: Any, emit: Emit, record: Record) -> None:
                   "noise": p.get("noise", False), "outcome": outcome, "detail": detail,
                   "run_id": run.id if run else None, "run_attempt": run.run_attempt if run else None,
                   "run_url": run.html_url if run else None, "conclusion": run.conclusion if run else None,
-                  "pr_url": executed.get("pr_url"),
+                  "pr_url": executed.get("pr_url"), "pr_number": executed.get("pr_number"),
                   "per_test_outcomes": [{"test_id": t, "outcome": per_test.get(t, "not run")}
                                         for t in ordered[:PER_TEST_OUTCOMES_MAX]]}
         fix_verification = next((v for v in reversed(state.get("verifications") or []) if v["kind"] == "fix_pr"),
@@ -475,9 +477,17 @@ def verified_outcome(state: dict) -> dict | None:
         last = verifications[-1]
         if last["noise"]:  # the re-run of the fix PR's CI, offered because only known-flaky tests failed there
             fixed = next(v for v in reversed(verifications) if v["kind"] == "fix_pr")
-            outcome = (policy.VERIFIED_FIXED if last["outcome"] == policy.VERIFIED_PASSED_ON_RERUN
-                       else policy.VERIFIED_FIXED_FLAKY_NOISE)
-            detail = f"{fixed['detail']}; re-run of the PR's CI: {last['detail']}"
+            targets = [t["test_id"] for t in fixed.get("per_test_outcomes") or []][:1]
+            flaky = ((last.get("per_test_outcomes") or [{}])[0]).get("test_id")  # the re-run's target comes first
+            pr = f"PR #{fixed['pr_number']}" if fixed.get("pr_number") else "the fix PR"
+            if last["outcome"] == policy.VERIFIED_PASSED_ON_RERUN:  # the final state goes last
+                outcome = policy.VERIFIED_FIXED
+                detail = (f"{', '.join(targets) or 'the target test'} passed in {pr}'s CI, and the known flaky "
+                          f"{flaky or 'test'} passed when re-run, so {pr}'s checks are green")
+            else:
+                outcome = policy.VERIFIED_FIXED_FLAKY_NOISE
+                detail = (f"{', '.join(targets) or 'the target test'} passed in {pr}'s CI; the known flaky "
+                          f"{flaky or 'test'} failed again when re-run, so {pr}'s checks stay red because of it")
         else:
             outcome, detail = last["outcome"], last["detail"]
     elif handover:

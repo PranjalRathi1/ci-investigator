@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
-from app.agent.schemas import Finding, LineRange, RuleCheck, TestDiagnosis
+from app.agent.schemas import Finding, LineRange, RuleCheck, SetupFix, TestDiagnosis
 from app.github.log_extract import REDACTED
 from app.mcp_server.schemas import check_relative_path
 
@@ -217,16 +217,22 @@ async def build_import_graph(test_file: str, read: FileReader, known_paths: set[
     """Follow the test file's imports breadth first, at most MAX_IMPORT_DEPTH deep, reading files with
     ``read`` (numbered code, or None when the file does not exist). Only modules inside the repo are
     followed: their top-level name is the top of a known repository path (the test file, changed files,
-    traceback paths). None when the test file itself cannot be read."""
+    traceback paths). None when the test file itself cannot be read.
+
+    One depth level at a time: the modules every file of a level imports are looked up together (the graph
+    is the same as a one-file-at-a-time walk: modules are added in the same order, and the same files read)."""
     texts: dict[str, str | None] = {}
+    reserved: set[str] = set()  # paths given one of the MAX_IMPORT_FILES reads (before the read returns)
     graph = ImportGraph(test_file)
 
     async def read_once(path: str) -> str | None:
         if path not in texts:
-            if len(texts) >= MAX_IMPORT_FILES:
-                graph.complete = False
-                return None
-            texts[path] = await read(path)
+            if path not in reserved:
+                if len(reserved) >= MAX_IMPORT_FILES:
+                    graph.complete = False
+                    return None
+                reserved.add(path)
+            texts[path] = await read(path)  # the same path read twice at once is one fetch (EvidenceSource)
         return texts[path]
 
     code = await read_once(test_file)
@@ -241,30 +247,44 @@ async def build_import_graph(test_file: str, read: FileReader, known_paths: set[
                 return candidate, text
         return None
 
-    visited, queue = {test_file}, [(test_file, code, 0)]
-    while queue:
-        path, code, depth = queue.pop(0)
-        for module, names in import_statements(code, path):
-            if module.split(".")[0] not in tops:
-                continue  # stdlib or third-party
-            parts = module.split(".")
-            for name in [module] + [".".join(parts[:i]) for i in range(1, len(parts))]:
-                graph.add(name, path, depth + 1)  # importing a.b also imports the package a
-            for name in names:
-                graph.add(f"{module}.{name}", path, depth + 1)  # "from a import b": b may be a module
-            if depth + 1 >= MAX_IMPORT_DEPTH:
-                continue  # deepest level: matched by name, not read
-            found = await resolve(module)
-            targets = [found] if found else []
-            if found is None or found[0].endswith("/__init__.py"):  # a package: names may be submodules
+    async def targets_of(module: str, names: list[str]) -> list[tuple[str, str]]:
+        """The files ``from module import names`` brings in: the module, or a package and its submodules."""
+        candidates = _candidates(module, roots, known_paths)
+        if candidates and all(c.endswith("/__init__.py") for c in candidates):
+            # a known package directory: its names are probably submodules, so they are looked up with it
+            found, *subs = await gather_ordered([resolve(module)] + [resolve(f"{module}.{n}") for n in names])
+            return [t for t in [found, *subs] if t]
+        found = await resolve(module)
+        targets = [found] if found else []
+        if found is None or found[0].endswith("/__init__.py"):  # a package: names may be submodules
+            subs = await gather_ordered([resolve(f"{module}.{name}") for name in names])
+            targets += [sub for sub in subs if sub]
+        return targets
+
+    visited, level = {test_file}, [(test_file, code)]
+    for depth in range(MAX_IMPORT_DEPTH):
+        work: list[tuple[str, str, list[str]]] = []  # (importing file, module, names), in walk order
+        for path, text in level:
+            for module, names in import_statements(text, path):
+                if module.split(".")[0] not in tops:
+                    continue  # stdlib or third-party
+                parts = module.split(".")
+                for name in [module] + [".".join(parts[:i]) for i in range(1, len(parts))]:
+                    graph.add(name, path, depth + 1)  # importing a.b also imports the package a
                 for name in names:
-                    if sub := await resolve(f"{module}.{name}"):
-                        targets.append(sub)
+                    graph.add(f"{module}.{name}", path, depth + 1)  # "from a import b": b may be a module
+                if depth + 1 < MAX_IMPORT_DEPTH:  # the deepest level is matched by name, not read
+                    work.append((path, module, names))
+        if not work:
+            break
+        found = await gather_ordered([targets_of(module, names) for _path, module, names in work])
+        level = []
+        for (path, _module, _names), targets in zip(work, found):
             for file, text in targets:
                 if file not in visited:
                     visited.add(file)
                     graph.importer[file] = path
-                    queue.append((file, text, depth + 1))
+                    level.append((file, text))
     return graph
 
 
@@ -317,6 +337,7 @@ class SubjectFacts:
     excerpt_lines: list[str] = field(default_factory=list)
     history: dict | None = None  # get_test_history data
     compare: dict | None = None  # compare_commits data
+    compare_untrusted: dict | None = None  # its commit messages and patches
     traceback_text: str | None = None  # get_log_excerpt(test_id) text
     imports: ImportGraph | None = None  # None: the test file could not be read
     changes: dict[tuple[str, str, str], Change] = field(default_factory=dict)  # (path, base sha, head sha)
@@ -400,6 +421,97 @@ def environment_checks(facts: SubjectFacts) -> tuple[bool, list[RuleCheck]]:
                             detail=f"{match[0]}: {match[1].strip()[:160]}" if match
                             else "no install/setup error pattern in the excerpt"))
     return before or match is not None, checks
+
+
+DEPENDENCY_FILE = re.compile(r"(?:^|/)(?:requirements[\w.-]*\.txt|pyproject\.toml|setup\.cfg|Pipfile|"
+                             r"Pipfile\.lock|poetry\.lock|package\.json)$")
+_SPECIFIER = r"(?:===|==|>=|<=|~=|!=|>|<)\s*[\w.*!+-]+"
+_PIP_MISSING = re.compile(r"Could not find a version that satisfies the requirement\s+([A-Za-z0-9][A-Za-z0-9._-]*)"
+                          rf"(?:\[[^\]]*\])?\s*({_SPECIFIER}(?:\s*,\s*{_SPECIFIER})*)?"
+                          r"(?:\s*\(from versions:\s*([^)]*)\))?")
+_FINAL_RELEASE = re.compile(r"^\d+(?:\.\d+)*$")
+
+
+def _pip_missing(lines: list[str]) -> tuple[str, str | None, str | None, bool] | None:
+    """(package, requested specifier, latest version listed, versions listed at all) from pip's error line."""
+    for line in lines:
+        match = _PIP_MISSING.search(line)
+        if match:
+            listed = [v.strip() for v in (match.group(3) or "").split(",") if v.strip() and v.strip() != "…"]
+            listed = [] if listed == ["none"] else listed
+            finals = [v for v in listed if _FINAL_RELEASE.match(v)]
+            latest = (finals or listed or [None])[-1]
+            requested = re.sub(r"\s+", "", match.group(2)) if match.group(2) else None
+            return match.group(1), requested, latest, match.group(3) is not None
+    return None
+
+
+def setup_diagnosis(facts: SubjectFacts) -> tuple[SetupFix | None, list[RuleCheck]]:
+    """What in the setup broke, using only values from the log and the diff: a dependency file that changed
+    (with its added line and commit) and, for pip's "No matching distribution", the package, the requested
+    version and the latest version listed in the same error line. A recommendation only: no automatic fix."""
+    compare = facts.compare or {}
+    fallback = compare.get("default_branch_comparison") or {}
+    window = fallback if fallback else compare
+    patches = {p["filename"]: p["patch"] for p in (facts.compare_untrusted or {}).get("patches") or []}
+    messages = {m["sha"]: m["message"] for m in (facts.compare_untrusted or {}).get("commit_messages") or []}
+    pip = _pip_missing(facts.excerpt_lines)
+    package = pip[0] if pip else None
+
+    changed = [f["filename"] for f in window.get("files") or [] if DEPENDENCY_FILE.search(f["filename"])]
+    file = line = None
+    for name in changed:
+        added = [ln[1:].strip() for ln in patches.get(name, "").splitlines()
+                 if ln.startswith("+") and not ln.startswith("+++") and ln[1:].strip()]
+        mentioning = [ln for ln in added if package and re.search(rf"(?<![\w-]){re.escape(package)}(?![\w-])", ln,
+                                                                   re.IGNORECASE)]
+        if mentioning or (file is None and added):
+            file, line = name, (mentioning or added)[0]
+            if mentioning:
+                break
+    if file is None and changed:
+        file = changed[0]
+    commits = window.get("commits") or []
+    commit = commits[0] if len(commits) == 1 else next(
+        (c for c in commits if any(word and word.lower() in messages.get(c["sha"], "").lower()
+                                   for word in (package, file and file.split("/")[-1]))), None)
+    title = messages.get(commit["sha"], "").strip().splitlines()[0] if commit and messages.get(commit["sha"]) else None
+    compared_with = fallback.get("label")
+    where = f" ({compared_with})" if compared_with else (" since the last green run" if compare.get("last_green_run")
+                                                         else "")
+    checks = [RuleCheck(
+        rule="environment.dependency_file_changed", passed=file is not None,
+        detail=(f"{file} changed{where}" + (f": +{line}" if line else "")
+                + (f" in {commit['sha'][:7]}" + (f" ({title})" if title else "") if commit else
+                   f" in one of {len(commits)} commits" if commits else "")) if file
+        else ("no dependency file changed" + where if window.get("files") is not None else
+              "no comparison available (no green run, and the default branch could not be compared)"))]
+    if pip:
+        name, requested, latest, listed = pip
+        available = (f"the latest available is {latest}" if latest
+                     else f"no version of {name} is available" if listed else None)
+        checks.append(RuleCheck(rule="environment.pip_version_not_found", passed=True,
+                                detail=f"pip found no {name}{requested or ''}"
+                                       + (f"; {available}" if available else "")))
+    if not pip and file is None:
+        return None, checks
+
+    tail = f" ({available})" if pip and available else ""
+    if pip and requested and requested.startswith("==") and file and line and package.lower() in line.lower():
+        text = f"{file} pins {package}{requested}, which doesn't exist{tail}. Change the pin."
+    elif pip and requested and file and line and package.lower() in line.lower():
+        text = f"{file} requires {package}{requested}, which no available version satisfies{tail}. Change it."
+    elif pip and requested and requested.startswith("=="):
+        text = f"{package}{requested} doesn't exist{tail}. Change the pin where it is set."
+    elif pip:
+        text = f"pip could not find {package}{requested or ''}{tail}. Change the requirement where it is set."
+    else:
+        text = (f"{file} changed" + (f" in {commit['sha'][:7]}" + (f" ({title})" if title else "") if commit else "")
+                + (f": {line}" if line else "") + ". Check that change first.")
+    fix = SetupFix(file=file, line=line, commit_sha=commit["sha"] if commit else None, commit_title=title,
+                   compared_with=compared_with, package=package, requested=pip[1] if pip else None,
+                   latest=pip[2] if pip else None, recommendation=text)
+    return fix, checks
 
 
 @dataclass
@@ -640,6 +752,8 @@ def decide(facts: SubjectFacts, proposal: TestDiagnosis | None, *, owner: str, r
                 f"the last green run and is {veto.link}, and a regression is never classified as flaky")
 
     adjusted, basis = None, None
+    setup, setup_checks = setup_diagnosis(facts) if is_env else (None, [])
+    checks += setup_checks
     if is_env:
         final, confidence = "environment", "high"
         if p not in (None, "environment"):
@@ -705,6 +819,8 @@ def decide(facts: SubjectFacts, proposal: TestDiagnosis | None, *, owner: str, r
     )
     if basis is not None:
         _attach_suspects(finding, proposal, basis, owner=owner, repo=repo, head_sha=head_sha)
+    if final == "environment":
+        finding.setup_fix = setup
     return finding
 
 
@@ -819,11 +935,14 @@ class EvidenceSource:
             self._fetched[key] = asyncio.ensure_future(self._run(tool, args))
         return await self._fetched[key]
 
-    def attribute(self, facts: SubjectFacts, since: int) -> None:
-        """Record in ``facts`` the fetches its requests (``self.requests[since:]``) caused, in the order a
-        sequential run would have made them: a call that an earlier request already made is not a new fetch."""
-        done = {key for _, key, _, _ in self.requests[:since]}
-        for _, key, tool, args in sorted(self.requests[since:], key=lambda r: r[0]):
+    def attribute(self, facts: SubjectFacts, prefix: tuple = ()) -> None:
+        """Record in ``facts`` the fetches its requests (those positioned under ``prefix``) caused, in the order
+        a sequential run would have made them: a call that an earlier request (an earlier subject's, positioned
+        before ``prefix``) already made is not a new fetch. Final as soon as this subject and every earlier one
+        have finished, whatever later subjects still do."""
+        n = len(prefix)
+        done = {key for pos, key, _, _ in self.requests if pos[:n] != prefix and pos < prefix}
+        for _, key, tool, args in sorted((r for r in self.requests if r[0][:n] == prefix), key=lambda r: r[0]):
             if key not in done:
                 done.add(key)
                 facts.fetched_by_verifier.append(tool)
@@ -913,10 +1032,43 @@ async def gather_facts(subject: dict, job: dict | None, run: dict, proposal: Tes
                        source: EvidenceSource, run_id: int) -> SubjectFacts:
     """The same facts whatever the AI proposed: every flaky outcome needs the regression facts too.
     Independent fetches run concurrently; ``facts.verifier_calls`` lists the fetches in sequential order."""
-    since = len(source.requests)
-    facts = await _gather_facts(subject, job, run, proposal, source, run_id)
-    source.attribute(facts, since)
+    prefix = _cursor().take()
+    token = _CURSOR.set(_Cursor(prefix))
+    try:
+        facts = await _gather_facts(subject, job, run, proposal, source, run_id)
+    finally:
+        _CURSOR.reset(token)
+    source.attribute(facts, prefix)
     return facts
+
+
+async def _in_place(prefix: tuple, work: Coroutine[Any, Any, SubjectFacts]) -> SubjectFacts:
+    _CURSOR.set(_Cursor(prefix))  # a task runs in its own copy of the context
+    return await work
+
+
+class Gathering:
+    """Every subject's facts gathered at once (they share one EvidenceSource, so a call two subjects need
+    runs once). ``facts(i)`` waits for subject i and attributes its fetches as a sequential run would have:
+    the findings and fetched_by_verifier don't depend on which subject finished first."""
+
+    def __init__(self, items: list[tuple[dict, dict | None, TestDiagnosis | None]], run: dict,
+                 source: EvidenceSource, run_id: int):
+        self.source = source
+        base = _cursor()
+        self.prefixes = [base.take() for _ in items]
+        self.tasks = [asyncio.ensure_future(_in_place(prefix, _gather_facts(subject, job, run, proposal, source,
+                                                                           run_id)))
+                      for prefix, (subject, job, proposal) in zip(self.prefixes, items)]
+
+    async def facts(self, index: int) -> SubjectFacts:
+        facts = await self.tasks[index]
+        self.source.attribute(facts, self.prefixes[index])
+        return facts
+
+    def cancel(self) -> None:
+        for task in self.tasks:
+            task.cancel()
 
 
 async def _gather_facts(subject: dict, job: dict | None, run: dict, proposal: TestDiagnosis | None,
@@ -933,23 +1085,32 @@ async def _gather_facts(subject: dict, job: dict | None, run: dict, proposal: Te
             facts.tests_ran = bool(summary_job.get("tests_ran"))
     facts.excerpt_lines = (job or {}).get("excerpt_lines") or []
     if subject["kind"] != "test":
+        if environment_checks(facts)[0]:  # a setup failure: what changed (a dependency file?) explains it
+            compare = await source.get("compare_commits", {"run_id": run_id})
+            facts.compare = (compare or {}).get("data")
+            facts.compare_untrusted = (compare or {}).get("untrusted_content")
         return facts
 
     test_id = subject["id"]
-    history, compare, excerpt = await gather_ordered([
-        source.get("get_test_history", {"run_id": run_id, "test_id": test_id}),
-        source.get("compare_commits", {"run_id": run_id}),
-        source.get("get_log_excerpt", {"job_id": subject["job_id"], "test_id": test_id}),
-    ])
-    facts.history = (history or {}).get("data")
-    facts.compare = (compare or {}).get("data")
-    facts.traceback_text = ((excerpt or {}).get("untrusted_content") or {}).get("log_excerpt")
 
     async def read(path: str) -> str | None:
         # the top of the file (where imports are), not a symbol or a line range the agent asked for
         snippet = await source.get("get_file_snippet", {"path": path, "ref": run["head_sha"], "symbol": None,
                                                         "start_line": None, "end_line": None})
         return ((snippet or {}).get("untrusted_content") or {}).get("code")
+
+    # The test file is read together with the rest: the import graph starts there, and reading it needs
+    # nothing the other three return (the graph waits for them only to know which paths are in the repo).
+    history, compare, excerpt, _test_file = await gather_ordered([
+        source.get("get_test_history", {"run_id": run_id, "test_id": test_id}),
+        source.get("compare_commits", {"run_id": run_id}),
+        source.get("get_log_excerpt", {"job_id": subject["job_id"], "test_id": test_id}),
+        read(facts.test_file),
+    ])
+    facts.history = (history or {}).get("data")
+    facts.compare = (compare or {}).get("data")
+    facts.compare_untrusted = (compare or {}).get("untrusted_content")
+    facts.traceback_text = ((excerpt or {}).get("untrusted_content") or {}).get("log_excerpt")
 
     facts.imports = await build_import_graph(facts.test_file, read, known_repo_paths(facts))
     wanted = changes_to_compare(facts, proposal)

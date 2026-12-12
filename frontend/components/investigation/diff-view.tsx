@@ -75,7 +75,7 @@ export function ValidationChecks({ checks }: { checks: ValidationCheck[] }) {
           <span className="min-w-0 [overflow-wrap:anywhere]">
             <span className="sr-only">{check.passed ? "Passed: " : "Failed: "}</span>
             {checkLabel(check.check)}
-            {check.detail ? <span className="text-ink-2"> — {check.detail}</span> : null}
+            {check.detail ? <span className="text-ink-2">: {check.detail}</span> : null}
           </span>
         </li>
       ))}

@@ -19,6 +19,7 @@ from app.github.log_extract import (
     redact,
     step_log_lines,
 )
+from app.github.client import GitHubError
 from app.github.models import WorkflowRun
 from app.mcp_server.log_cache import LogCache
 from app.mcp_server.output import make_result
@@ -197,7 +198,13 @@ async def compare_commits(gh, args: CompareInput, cache: LogCache) -> dict:
             f"{run.head_branch!r} created before this run (out of the {RUN_LIST_SIZE} most recent) "
             "concluded success on its latest attempt. There is no window to compare."
         )
-        return make_result(data, {}, notes)
+        fallback = await _compare_with_default_branch(gh, args, run, notes)
+        if fallback is None:
+            return make_result(data, {}, notes)
+        data["default_branch_comparison"], untrusted = fallback
+        data["message"] += (f" Instead, the failing commit was {data['default_branch_comparison']['label']}: "
+                            "default_branch_comparison lists what this branch changed (it is not a green run).")
+        return make_result(data, untrusted, notes)
 
     data["last_green_run"] = {"run_id": green.id, "head_sha": green.head_sha, "run_attempt": green.run_attempt,
                               "created_at": green.created_at.isoformat(), "html_url": green.html_url}
@@ -210,6 +217,32 @@ async def compare_commits(gh, args: CompareInput, cache: LogCache) -> dict:
         return make_result(data, {"commit_messages": [], "patches": []}, notes)
 
     cmp = await gh.compare_commits(args.owner, args.repo, green.head_sha, run.head_sha)
+    data["window"] = {"base_sha": green.head_sha, "head_sha": run.head_sha, "status": cmp.status,
+                      "ahead_by": cmp.ahead_by, "total_commits": cmp.total_commits,
+                      "files_changed": len(cmp.files)}
+    data["commits"], data["files"], untrusted = _comparison(cmp, notes)
+    return make_result(data, untrusted, notes)
+
+
+async def _compare_with_default_branch(gh, args: CompareInput, run: WorkflowRun,
+                                       notes: list[str]) -> tuple[dict, dict] | None:
+    """No green run on the failing branch: what the branch changed compared with the repository's default
+    branch (base = the default branch, head = the failing commit). None if that can't be compared."""
+    try:
+        default = (await gh.get_repo_info(args.owner, args.repo)).default_branch
+        if not default or default == run.head_branch:
+            return None
+        cmp = await gh.compare_commits(args.owner, args.repo, default, run.head_sha)
+    except GitHubError:
+        return None
+    commits, files, untrusted = _comparison(cmp, notes)
+    return ({"base_branch": default, "head_sha": run.head_sha, "label": f"compared with {default} (this branch has "
+             "no passing run)", "status": cmp.status, "ahead_by": cmp.ahead_by, "total_commits": cmp.total_commits,
+             "files_changed": len(cmp.files), "commits": commits, "files": files}, untrusted)
+
+
+def _comparison(cmp, notes: list[str]) -> tuple[list[dict], list[dict], dict]:
+    """(commits newest first, file rows, untrusted commit messages and patches) of one compare result."""
     commits = cmp.commits
     if len(commits) > MAX_COMMITS_LISTED:
         notes.append(f"{len(commits)} commits in the window; the {MAX_COMMITS_LISTED} most recent are listed")
@@ -219,11 +252,6 @@ async def compare_commits(gh, args: CompareInput, cache: LogCache) -> dict:
     if len(files) > MAX_FILES_LISTED:
         notes.append(f"{len(files)} files changed; the first {MAX_FILES_LISTED} are listed")
         files = files[:MAX_FILES_LISTED]
-
-    data["window"] = {"base_sha": green.head_sha, "head_sha": run.head_sha, "status": cmp.status,
-                      "ahead_by": cmp.ahead_by, "total_commits": cmp.total_commits,
-                      "files_changed": len(cmp.files)}
-    data["commits"] = [{"sha": c.sha, "author": c.author} for c in commits]
     patches: list[dict] = []
     file_rows: list[dict] = []
     for f in files:
@@ -240,14 +268,14 @@ async def compare_commits(gh, args: CompareInput, cache: LogCache) -> dict:
             patches.append({"filename": f.filename, "patch": "\n".join(kept)})
     if any(row["patch_truncated"] for row in file_rows):
         notes.append(f"patches longer than {MAX_PATCH_LINES} lines were cut (see files[].patch_truncated)")
-    data["files"] = file_rows
     messages = []
     for c in commits:
         message = c.message.strip()
         if len(message) > MAX_COMMIT_MESSAGE_CHARS:
             message = message[:MAX_COMMIT_MESSAGE_CHARS] + " …[message truncated]"
         messages.append({"sha": c.sha, "message": message})
-    return make_result(data, {"commit_messages": messages, "patches": patches}, notes)
+    return ([{"sha": c.sha, "author": c.author} for c in commits], file_rows,
+            {"commit_messages": messages, "patches": patches})
 
 
 # ------------------------------------------------------------------ 4. get_file_snippet

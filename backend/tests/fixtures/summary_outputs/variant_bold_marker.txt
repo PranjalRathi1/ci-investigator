@@ -1,0 +1,6 @@
+**Summary**
+Two tests failed. tests/test_cart.py::test_total_with_tax_on_half_cent_boundary is a regression (high confidence): shop/pricing.py changed since the last green run; recommended action: fix. tests/test_notifications.py::test_order_confirmation_is_delivered is flaky (high confidence); recommended action: rerun.
+
+**=== IN SIMPLE TERMS ===**
+[1] **What broke:** The checkout total with 9% tax now shows 35.42 instead of 35.43: the tax of 2.925 is rounded down. **What to do:** Restore the half-up rounding in the tax calculation.
+[2] **What broke:** The order confirmation check failed at random, not because of a bug. **What to do:** Run the tests again.

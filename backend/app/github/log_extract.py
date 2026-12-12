@@ -101,8 +101,28 @@ LINE_TRUNCATED_SUFFIX = " …[line truncated]"
 _ERROR_RE = re.compile(r"\bFAILED\b|\bERROR\b|Error:|^\s*error:")
 
 
+_PIP_VERSIONS = re.compile(r"\(from versions: ([^)]*)\)")
+PIP_VERSIONS_KEPT_HEAD, PIP_VERSIONS_KEPT_TAIL = 2, 6
+
+
+def shorten_pip_versions(line: str) -> str:
+    """pip's "(from versions: …)" list can run to thousands of characters, and the newest versions are at its
+    END, where a plain cut would drop them. Keep its first and last versions, with "…" between."""
+    match = _PIP_VERSIONS.search(line)
+    if not match:
+        return line
+    versions = [v.strip() for v in match.group(1).split(",")]
+    if len(versions) <= PIP_VERSIONS_KEPT_HEAD + PIP_VERSIONS_KEPT_TAIL:
+        return line
+    kept = versions[:PIP_VERSIONS_KEPT_HEAD] + ["…"] + versions[-PIP_VERSIONS_KEPT_TAIL:]
+    return line[:match.start(1)] + ", ".join(kept) + line[match.end(1):]
+
+
 def cut_line(line: str) -> tuple[str, bool]:
-    """(line, was_cut): a line longer than MAX_LINE_CHARS ends with LINE_TRUNCATED_SUFFIX."""
+    """(line, was_cut): a line longer than MAX_LINE_CHARS ends with LINE_TRUNCATED_SUFFIX (pip's version
+    list is shortened in the middle first, so the latest versions survive)."""
+    if len(line) > MAX_LINE_CHARS:
+        line = shorten_pip_versions(line)
     if len(line) <= MAX_LINE_CHARS:
         return line, False
     return line[: MAX_LINE_CHARS - len(LINE_TRUNCATED_SUFFIX)] + LINE_TRUNCATED_SUFFIX, True

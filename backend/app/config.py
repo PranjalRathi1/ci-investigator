@@ -47,6 +47,11 @@ class Settings(BaseModel):
     max_output_tokens_agent_step: str | None = None
     max_output_tokens_diagnose: str | None = None
     max_output_tokens_summary: str | None = None
+    # Reasoning effort per call role (defaults and the accepted values in app/agent/llm.py)
+    reasoning_effort_agent: str | None = None
+    reasoning_effort_diagnose: str | None = None
+    reasoning_effort_summary: str | None = None
+    reasoning_effort_fix: str | None = None
     # Action stage (fix PR / re-run): tokens kept back for it during the diagnosis, its output cap, and caps on
     # executed actions
     fix_stage_reserve_tokens: str | None = None

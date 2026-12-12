@@ -1,7 +1,6 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
 
-import { TimelineSkeleton } from "@/components/investigation/timeline";
 import { buttonPrimary, textLink } from "@/components/primitives";
 import { API_URL } from "@/lib/api";
 
@@ -15,11 +14,20 @@ export function InvestigationSkeleton() {
           <span className="h-3.5 w-1/2 max-w-[24rem] rounded-sm bg-rule" />
         </div>
       </div>
-      <div className="mx-auto grid w-full max-w-[80rem] gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_24rem] lg:gap-8">
-        <div className="rounded-sm border border-rule">
-          <TimelineSkeleton rows={4} />
+      {/* The shape of what is coming: the status line, a few plain steps, then the collapsed "Technical details". */}
+      <div className="mx-auto flex w-full max-w-[80rem] flex-col gap-8 px-4 py-6 sm:px-6 lg:py-8">
+        <div className="flex max-w-[40rem] flex-col gap-6">
+          <span className="h-7 w-56 rounded-sm bg-rule" />
+          <div className="flex flex-col gap-3">
+            <span className="h-5 w-24 rounded-sm bg-rule" />
+            <span className="h-3.5 w-3/4 rounded-sm bg-rule" />
+            <span className="h-3.5 w-2/3 rounded-sm bg-rule" />
+            <span className="h-3.5 w-1/2 rounded-sm bg-rule" />
+          </div>
         </div>
-        <div className="h-40 rounded-sm border border-rule bg-panel" />
+        <div className="border-t border-rule pt-5">
+          <span className="block h-5 w-40 rounded-sm bg-rule" />
+        </div>
       </div>
     </div>
   );

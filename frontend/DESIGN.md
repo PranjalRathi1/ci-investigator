@@ -54,7 +54,8 @@ Status colours carry meaning only. If something is not a failure, it is not red.
 - 4px base. Allowed steps: 4, 8, 12, 16, 24, 32, 48 (Tailwind `1, 2, 3, 4, 6, 8, 12`). Tight inside a group, generous between groups, more space above a heading than below it.
 - Radius: 3px everywhere (`rounded-sm`): inputs, buttons, chips, pills, panels. Crisp, not pill-shaped.
 - No shadows. Depth comes from the neutral layers (`bg` / `panel` / `sunken`) and 1px rules.
-- Layout: content max width 80rem. The investigation page uses two columns from `lg` (timeline, then a 24rem sticky Findings panel) and one column below that.
+- Layout: content max width 80rem. The investigation page leads with the plain story in one column of at most 40rem (prose lines at most 65ch, `text-wrap: pretty`), then a hairline and "Technical details", a native `<details>` collapsed by default and remembered in localStorage. Inside it, from `lg`, two columns: the timeline, then a 24rem sticky Findings panel capped at the viewport height that scrolls on its own; one column below `lg`.
+- Story. A status line (h2 with a lamp), then "What happened", "What we did" (a drawn check for done, a live lamp for now, with sr-only "Done:"/"Now:"), the approval card (`warn` tint, one question, one sentence, the buttons, the diff under "See the exact change") and "Result". Plain words only: no test ids, SHAs or rule names.
 
 ## Components
 
@@ -66,7 +67,7 @@ Status colours carry meaning only. If something is not a failure, it is not red.
 - **Readout window.** `sunken` background, 1px `rule`, mono text, a line-number gutter that can't be selected. Long excerpts (over 30 lines) start collapsed (native `<details>`).
 - **Classification badge.** Lamp + label in a 24px status rule: regression `fail`, flaky / suspected flaky `warn`, environment `env`, insufficient evidence `info`.
 - **Finding card.** One Findings section per failing test: mono test id, badge + confidence, explanation, "Adjusted by evidence rules because …" when the rules changed the AI's proposal, commit and file:lines links as legend + readout, the rule checks as a drawn check / cross list: the mark goes with the rule's condition (met `pass`, not met `ink-3`: an unmet check is not a failure), then the observed fact in `ink-2`, and the recommended action as text.
-- **Usage line.** Mono, tabular: "N AI calls · N tool calls · ~X tokens · ~$Y" under the summary.
+- **Usage line.** Mono, tabular: "N AI calls · N tool calls · ~X tokens (~R reasoning) · ~$Y" under the summary. The reasoning part (the model's hidden reasoning, already inside the total) shows only when the model reported some.
 - **Chips.** Mono test ids in a 1px rule; failing ones use the `fail` colours. Long ids wrap only after `/`, `::` or `_` (`<wbr>` via `BreakableId`), never mid-word, and copy back unchanged.
 - **Labels vs controls.** Only controls get an outlined border. A read-only fact such as the mode ("Actions enabled" / "Read-only") is a flat `sunken` label at the same 32px height as the pill and the Stop button.
 - **Notices.** Inline, never modal: a lamp, one sentence that names the problem, and the recovery action.
