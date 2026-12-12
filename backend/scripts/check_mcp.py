@@ -11,8 +11,8 @@ import asyncio
 import json
 import sys
 
-import httpx2
-from mcp import Client
+import httpx
+from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from app.config import ConfigError, get_settings, mcp_internal_token
@@ -34,13 +34,13 @@ def first_lines(text: str, n: int) -> str:
     return "\n".join(f"    {line}" for line in lines[:n]) + more
 
 
-async def call(client: Client, name: str, args: dict) -> dict | None:
+async def call(client: ClientSession, name: str, args: dict) -> dict | None:
     result = await client.call_tool(name, args)
     text = result.content[0].text if result.content else "{}"
     body = json.loads(text)
     flag = " (truncated)" if body.get("truncated") else ""
-    print(f"  {len(text)} chars{flag}, is_error={result.is_error}")
-    if result.is_error:
+    print(f"  {len(text)} chars{flag}, is_error={result.isError}")
+    if result.isError:
         print(f"  ERROR {body['error']['code']}: {body['error']['message']}")
         for field in body["error"].get("fields", []):
             print(f"    {field['field']}: {field['problem']}")
@@ -56,24 +56,26 @@ async def main(url: str) -> int:
     except ConfigError as exc:
         print(f"Config error: {exc}")
         return 1
-    # The httpx client is opened exactly once, here. mcp 2.3.0's streamable_http_client never enters or
+    # The httpx client is opened exactly once, here. The SDK's streamable_http_client never enters or
     # closes a client passed as http_client (it only manages one it creates itself), so we own its lifecycle.
     headers = {"Authorization": f"Bearer {token}"}
-    async with httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(120.0)) as http:
+    async with httpx.AsyncClient(headers=headers, timeout=httpx.Timeout(120.0)) as http:
         try:  # a clear message instead of a transport error deep inside the MCP client
             await http.get(url.rsplit("/mcp", 1)[0] + "/health")
-        except httpx2.TransportError as exc:
+        except httpx.TransportError as exc:
             print(f"Could not reach the server at {url} ({type(exc).__name__}). Is `python run_dev.py` running?")
             return 1
-        async with Client(streamable_http_client(url, http_client=http)) as client:
+        async with (streamable_http_client(url, http_client=http) as (read, write, _),
+                    ClientSession(read, write) as client):
+            await client.initialize()
             return await run_checks(client)
 
 
-async def run_checks(client: Client) -> int:
+async def run_checks(client: ClientSession) -> int:
     base = {"owner": OWNER, "repo": REPO}
     section("Tools")
     for tool in (await client.list_tools()).tools:
-        print(f"  {tool.name}({', '.join(tool.input_schema.get('properties', {}))})")
+        print(f"  {tool.name}({', '.join(tool.inputSchema.get('properties', {}))})")
 
     section(f"1. get_failed_run_summary  run {RUN_ID}")
     summary = await call(client, "get_failed_run_summary", {**base, "run_id": RUN_ID})

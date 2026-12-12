@@ -7,7 +7,7 @@ An AI agent that investigates failed GitHub Actions workflows, identifies eviden
 Code complete by 14 Dec 2026 evening (IST). 15 Dec is for the demo video only.
 
 ## Stack
-- Backend: Python 3.13, FastAPI, Pydantic v2, httpx, LangGraph + langgraph-checkpoint-postgres, OpenAI (model: gpt-5.6-luna), MCP Python SDK (FastMCP) mounted at /mcp inside the same FastAPI app, langchain-mcp-adapters, Langfuse.
+- Backend: Python 3.13, FastAPI, Pydantic v2, httpx, LangGraph + langgraph-checkpoint-postgres, OpenAI (model: gpt-6-luna, read only from the OPENAI_MODEL env var), MCP Python SDK 1.x (FastMCP; pinned below 2 because langchain-mcp-adapters requires mcp<2) mounted at /mcp inside the same FastAPI app, langchain-mcp-adapters, Langfuse.
 - Database: Postgres (Neon). Stores app tables, LangGraph checkpoints, and the SSE event log.
 - Frontend: Next.js (App Router) + TypeScript + Tailwind. Browser EventSource for SSE.
 - Hosting: Render (backend), Vercel (frontend), Neon (database).

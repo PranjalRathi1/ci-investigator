@@ -33,7 +33,16 @@ The backend reads its settings from environment variables. A `.env` file is opti
    | `DATABASE_URL` | the Neon **direct** (non-pooled) connection string, ending in `?sslmode=require` |
    | `FRONTEND_ORIGIN` | `http://localhost:3000` for now; set to the Vercel URL in step 3 |
    | `MCP_INTERNAL_TOKEN` | **required**: a long random string (`python -c "import secrets; print(secrets.token_urlsafe(32))"`). Guards `/mcp`; the app refuses to start on Render without it |
-   | `OPENAI_API_KEY`, `OPENAI_MODEL`, `LANGFUSE_*` | optional for now; add them when the agent step needs them |
+   | `OPENAI_API_KEY` | **required** for the agent: your OpenAI key |
+   | `OPENAI_MODEL` | **required**: `gpt-6-luna` (the only place the model is named) |
+   | `ALLOW_LIVE_LLM` | `true` to let the agent call OpenAI. Any other value (or unset) refuses every AI call: the kill switch |
+   | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | optional: tracing. Without the keys, tracing is off and a warning is logged at startup |
+   | `MCP_URL` | optional: leave unset. Defaults to `http://127.0.0.1:$PORT/mcp` (Render sets `PORT`) |
+   | `MAX_TOKENS_PER_INVESTIGATION`, `MAX_LLM_CALLS_PER_INVESTIGATION`, `MAX_TOOL_CALLS_PER_INVESTIGATION` | optional: `40000`, `10`, `10` |
+   | `DAILY_TOKEN_LIMIT` | optional: `500000` tokens per UTC day; over it, new investigations get 429 |
+   | `MAX_OUTPUT_TOKENS_AGENT_STEP`, `MAX_OUTPUT_TOKENS_DIAGNOSE`, `MAX_OUTPUT_TOKENS_SUMMARY` | optional: `500`, `1200`, `250` |
+   | `RATE_LIMIT_PER_HOUR`, `RATE_LIMIT_PER_DAY`, `MAX_CONCURRENT_INVESTIGATIONS` | optional: `5`, `15`, `2` |
+   | `OPENAI_PRICE_INPUT_PER_1M`, `OPENAI_PRICE_CACHED_INPUT_PER_1M`, `OPENAI_PRICE_OUTPUT_PER_1M` | optional: USD per 1M tokens, for the cost estimate. Unset = no cost shown |
 
 4. **Create Web Service.** When the deploy is live, check it:
    ```

@@ -4,10 +4,28 @@ import { useRouter } from "next/navigation";
 import { useState, useTransition, type ReactNode } from "react";
 
 import { LogExcerpt } from "@/components/investigation/log-excerpt";
-import { BreakableId, ExternalLink, RetryIcon, StatusLamp, buttonSecondary } from "@/components/primitives";
+import {
+  BreakableId,
+  CheckIcon,
+  ChevronIcon,
+  CrossIcon,
+  ExternalLink,
+  RetryIcon,
+  StatusLamp,
+  buttonSecondary,
+} from "@/components/primitives";
 import { ApiError, createInvestigation } from "@/lib/api";
-import { str, strList, type InvestigationEvent } from "@/lib/events";
-import { formatTime, plural, type Tone } from "@/lib/status";
+import {
+  CLASSIFICATION_DISPLAY,
+  ruleLabel,
+  str,
+  strList,
+  usageLine,
+  type Classification,
+  type InvestigationEvent,
+  type RuleCheck,
+} from "@/lib/events";
+import { formatDateTime, formatTime, plural, type Tone } from "@/lib/status";
 
 export interface RowContext {
   runUrl: string;
@@ -153,8 +171,221 @@ function IngestDoneContent({ event }: RowProps) {
   const tests = strList(p.failing_tests).length;
   return (
     <p>
-      Evidence collected
-      {jobs !== null ? `: ${plural(jobs, "failed job")}, ${plural(tests, "failing test")}` : ""}.
+      Log read
+      {jobs !== null ? `: ${plural(jobs, "failed job")}, ${plural(tests, "failing test")}` : ""}. The agent investigates next.
+    </p>
+  );
+}
+
+// ---------------------------------------------------------------- agent
+
+/** owner/repo are the same on every call: leave them out of the compact view. */
+function compactArgs(args: unknown): string {
+  if (!args || typeof args !== "object") return "";
+  return Object.entries(args as Record<string, unknown>)
+    .filter(([key, value]) => key !== "owner" && key !== "repo" && value !== null && value !== undefined)
+    .map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`)
+    .join("  ");
+}
+
+function AgentStepContent({ event }: RowProps) {
+  const args = compactArgs(event.payload.args);
+  return (
+    <p className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+      <span className="font-mono text-mono-sm font-medium">{str(event.payload.tool) ?? "tool"}</span>
+      {args ? <span className="min-w-0 font-mono text-mono-sm text-ink-2 [overflow-wrap:anywhere]">{args}</span> : null}
+    </p>
+  );
+}
+
+function ToolResultContent({ event }: RowProps) {
+  const p = event.payload;
+  const payload = str(p.payload);
+  const ok = p.ok !== false;
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <span className="font-mono text-mono-sm text-ink-2">{str(p.tool) ?? "tool"}</span>
+        {p.cache_hit === true ? (
+          <span className="rounded-sm border border-info-rule bg-info-bg px-1.5 text-legend font-semibold text-info uppercase">
+            cached
+          </span>
+        ) : null}
+        <span className={`min-w-0 [overflow-wrap:anywhere] ${ok ? "text-ink" : "text-warn"}`}>
+          {ok ? "" : "Tool error: "}
+          {str(p.summary) ?? ""}
+        </span>
+      </p>
+      {payload ? (
+        <details className="group rounded-sm border border-rule bg-sunken">
+          <summary className="flex items-center gap-2 px-3 py-1.5 text-sm text-ink-2 select-none hover:text-ink [&::-webkit-details-marker]:hidden">
+            <ChevronIcon />
+            Payload
+          </summary>
+          <pre className="max-h-80 overflow-auto border-t border-rule px-3 py-2 font-mono text-mono-sm whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">
+            {payload}
+          </pre>
+        </details>
+      ) : null}
+    </div>
+  );
+}
+
+function AgentDoneContent({ event }: RowProps) {
+  const p = event.payload;
+  const calls = typeof p.tool_calls === "number" ? ` (${plural(p.tool_calls, "tool call")})` : "";
+  return (
+    <p>
+      {str(p.reason) ?? "The agent stopped gathering evidence."}
+      <span className="text-ink-2">{calls}</span>
+    </p>
+  );
+}
+
+export function ClassificationBadge({ value }: { value: Classification }) {
+  const display = CLASSIFICATION_DISPLAY[value];
+  const tones: Record<typeof display.tone, string> = {
+    fail: "border-fail-rule bg-fail-bg text-fail",
+    warn: "border-warn-rule bg-warn-bg text-warn",
+    env: "border-env-rule bg-env-bg text-env",
+    info: "border-info-rule bg-info-bg text-info",
+  };
+  return (
+    <span
+      className={`inline-flex h-6 items-center gap-1.5 rounded-sm border px-2 text-sm font-medium whitespace-nowrap ${tones[display.tone]}`}
+    >
+      <StatusLamp tone={display.tone} />
+      {display.label}
+    </span>
+  );
+}
+
+function isClassification(value: unknown): value is Classification {
+  return typeof value === "string" && value in CLASSIFICATION_DISPLAY;
+}
+
+function DiagnosisContent({ event }: RowProps) {
+  const p = event.payload;
+  const tests = Array.isArray(p.tests) ? (p.tests as Record<string, unknown>[]) : [];
+  if (tests.length === 0) {
+    return <p className="text-ink-2">{str(p.error) ?? "The AI proposed no diagnosis."}</p>;
+  }
+  return (
+    <div className="flex flex-col gap-1">
+      <p className="text-sm text-ink-2">The AI proposes (the evidence rules decide next):</p>
+      <ul className="flex flex-col gap-2">
+        {tests.map((t, index) => (
+          <li key={`${str(t.test_id)}-${index}`} className="flex flex-col gap-1">
+            <span className="flex flex-wrap items-center gap-2">
+              {isClassification(t.proposed_classification) ? (
+                <ClassificationBadge value={t.proposed_classification} />
+              ) : (
+                <span className="text-sm text-ink-2">no classification</span>
+              )}
+              <span className="min-w-0 font-mono text-mono-sm break-words">
+                <BreakableId value={str(t.test_id) ?? ""} />
+              </span>
+            </span>
+            {str(t.explanation) ? <span className="text-sm text-ink-2">{str(t.explanation)}</span> : null}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+export function RuleCheckList({ checks }: { checks: RuleCheck[] }) {
+  if (checks.length === 0) return null;
+  return (
+    <ul aria-label="Rule checks" className="flex flex-col gap-1 text-sm">
+      {checks.map((check, index) => (
+        <li key={`${check.rule}-${index}`} className="flex items-start gap-2">
+          <span className={`mt-0.5 flex shrink-0 ${check.passed ? "text-pass" : "text-ink-3"}`}>
+            {check.passed ? <CheckIcon /> : <CrossIcon />}
+          </span>
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            <span className="sr-only">{check.passed ? "Yes: " : "No: "}</span>
+            {ruleLabel(check.rule)}
+            {check.detail ? <span className="text-ink-2"> — {check.detail}</span> : null}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function EvidenceCheckContent({ event }: RowProps) {
+  const p = event.payload;
+  const proposed = isClassification(p.proposed_classification) ? p.proposed_classification : null;
+  const decided = isClassification(p.classification) ? p.classification : null;
+  const checks = Array.isArray(p.rule_checks)
+    ? (p.rule_checks as Record<string, unknown>[]).map((c) => ({
+        rule: str(c.rule) ?? "rule",
+        passed: c.passed === true,
+        detail: str(c.detail) ?? "",
+      }))
+    : [];
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="font-mono text-mono-sm break-words">
+        <BreakableId value={str(p.test_id) ?? ""} />
+      </p>
+      <p className="flex flex-wrap items-center gap-2 text-sm">
+        {decided ? <ClassificationBadge value={decided} /> : null}
+        {str(p.confidence) ? <span className="text-ink-2">{str(p.confidence)} confidence</span> : null}
+        {proposed && proposed !== decided ? (
+          <span className="text-ink-2">(the AI proposed {CLASSIFICATION_DISPLAY[proposed].label.toLowerCase()})</span>
+        ) : null}
+      </p>
+      {str(p.adjusted_reason) ? (
+        <p className="text-sm">{str(p.adjusted_reason)}</p>
+      ) : null}
+      <RuleCheckList checks={checks} />
+    </div>
+  );
+}
+
+function SummaryDraftContent({ event }: RowProps) {
+  return <p className="whitespace-pre-wrap">{str(event.payload.text) ?? ""}</p>;
+}
+
+function ReportContent({ event }: RowProps) {
+  const p = event.payload;
+  const usage = p.usage && typeof p.usage === "object" ? (p.usage as Record<string, unknown>) : {};
+  const n = (v: unknown) => (typeof v === "number" ? v : 0);
+  const line = usageLine({
+    llmCalls: n(usage.llm_calls),
+    toolCalls: n(usage.tool_calls),
+    inputTokens: n(usage.input_tokens),
+    cachedInputTokens: n(usage.cached_input_tokens),
+    outputTokens: n(usage.output_tokens),
+    costUsd: typeof usage.estimated_cost_usd === "number" ? usage.estimated_cost_usd : null,
+  });
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="whitespace-pre-wrap">{str(p.summary) ?? ""}</p>
+      {p.budget_limited === true ? (
+        <p className="text-sm text-warn">Budget limited: {str(p.budget_reason) ?? "the AI budget ran out."}</p>
+      ) : null}
+      <p className="font-mono text-mono-sm text-ink-2 tabular-nums">{line}</p>
+    </div>
+  );
+}
+
+function CacheHitContent({ event }: RowProps) {
+  return <p>{cacheHitText(str(event.payload.cached_at))}</p>;
+}
+
+export function cacheHitText(cachedAt: string | null): string {
+  const when = formatDateTime(cachedAt);
+  return `Same run, nothing changed since ${when || "the last investigation"} — showing the previous result (no new AI cost).`;
+}
+
+function BudgetLimitedContent({ event }: RowProps) {
+  return (
+    <p>
+      {str(event.payload.reason) ?? "The AI budget is used up."} The evidence rules still decide each test without
+      the AI.
     </p>
   );
 }
@@ -185,7 +416,16 @@ const ROWS: Record<string, RowSpec> = {
   run_summary: { label: "Run", Content: RunSummaryContent },
   failed_step: { label: "Failed step", tone: "fail", Content: FailedStepContent },
   log_excerpt: { label: "Log excerpt", Content: LogExcerptContent },
-  ingest_done: { label: "Done", Content: IngestDoneContent },
+  ingest_done: { label: "Log read", Content: IngestDoneContent },
+  cache_hit: { label: "From cache", tone: "info", Content: CacheHitContent },
+  agent_step: { label: "Tool call", Content: AgentStepContent },
+  tool_result: { label: "Result", Content: ToolResultContent },
+  agent_done: { label: "Gathered", Content: AgentDoneContent },
+  budget_limited: { label: "Budget limit", tone: "warn", Content: BudgetLimitedContent },
+  diagnosis_proposed: { label: "Diagnosis", Content: DiagnosisContent },
+  evidence_check: { label: "Evidence check", Content: EvidenceCheckContent },
+  report_delta: { label: "Summary", Content: SummaryDraftContent },
+  report: { label: "Report", Content: ReportContent },
   error: { label: "Error", tone: "fail", Content: ErrorContent },
   stopped: { label: "Stopped", tone: "info", Content: MessageContent },
   interrupted: { label: "Interrupted", tone: "warn", Content: MessageContent },
@@ -203,7 +443,9 @@ export function eventLabel(type: string): string {
 // ---------------------------------------------------------------- rows
 
 export function TimelineRow({ event, context }: RowProps) {
-  const { label, tone, Content } = specFor(event.type);
+  const spec = specFor(event.type);
+  const { tone, Content } = spec;
+  const label = event.type === "tool_result" && event.payload.by === "verifier" ? "Verifier" : spec.label;
   const isError = event.type === "error";
   return (
     // Fixed grid: a head line (seq, type, time) and the content below it, spanning the

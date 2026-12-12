@@ -35,6 +35,25 @@ class Settings(BaseModel):
     langfuse_host: str | None = None
     frontend_origin: str | None = None  # CORS; defaults to http://localhost:3000
     mcp_internal_token: SecretStr | None = None  # bearer token for /mcp; see mcp_internal_token()
+    # Agent (step 5). The real OpenAI client is built only when ALLOW_LIVE_LLM is exactly "true".
+    allow_live_llm: str | None = None
+    mcp_url: str | None = None  # where the agent reaches our own /mcp; default http://127.0.0.1:{PORT}/mcp
+    port: str | None = None  # set by Render; 8000 locally (run_dev.py)
+    # Token budget and abuse limits (integers; defaults in app/agent/budget.py)
+    max_tokens_per_investigation: str | None = None
+    max_llm_calls_per_investigation: str | None = None
+    max_tool_calls_per_investigation: str | None = None
+    daily_token_limit: str | None = None
+    max_output_tokens_agent_step: str | None = None
+    max_output_tokens_diagnose: str | None = None
+    max_output_tokens_summary: str | None = None
+    rate_limit_per_hour: str | None = None
+    rate_limit_per_day: str | None = None
+    max_concurrent_investigations: str | None = None
+    # USD per 1M tokens, for the estimated cost shown in the report (unset: no cost estimate)
+    openai_price_input_per_1m: str | None = None
+    openai_price_cached_input_per_1m: str | None = None
+    openai_price_output_per_1m: str | None = None
 
 
 ALL_KEYS = tuple(name.upper() for name in Settings.model_fields)
@@ -67,6 +86,16 @@ def mcp_internal_token(settings: Settings) -> str:
     if is_production():
         raise ConfigError("Missing required setting(s): MCP_INTERNAL_TOKEN (required in production).")
     return DEV_MCP_INTERNAL_TOKEN
+
+
+def live_llm_allowed(settings: Settings) -> bool:
+    """The kill switch: live OpenAI calls only when ALLOW_LIVE_LLM is exactly "true"."""
+    return settings.allow_live_llm == "true"
+
+
+def mcp_url(settings: Settings) -> str:
+    """URL of our own MCP endpoint, as the agent reaches it (same process, loopback)."""
+    return settings.mcp_url or f"http://127.0.0.1:{settings.port or 8000}/mcp"
 
 
 def get_settings(*required: str) -> Settings:

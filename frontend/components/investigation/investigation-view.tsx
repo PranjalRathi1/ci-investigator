@@ -5,7 +5,13 @@ import { useEffect, useState } from "react";
 import { FindingsPanel } from "@/components/investigation/findings-panel";
 import { InvestigationSkeleton, NotFoundState, UnreachableState } from "@/components/investigation/page-states";
 import { RunHeader } from "@/components/investigation/run-header";
-import { TimelineRow, TimelineSkeleton, eventLabel, type RowContext } from "@/components/investigation/timeline";
+import {
+  TimelineRow,
+  TimelineSkeleton,
+  cacheHitText,
+  eventLabel,
+  type RowContext,
+} from "@/components/investigation/timeline";
 import {
   useEventStream,
   useInvestigation,
@@ -15,6 +21,7 @@ import { Notice, buttonSecondary } from "@/components/primitives";
 import type { Investigation } from "@/lib/api";
 import {
   TERMINAL_EVENT_TYPES,
+  collapseSummaryDeltas,
   deriveFindings,
   deriveStatus,
   lastOfType,
@@ -59,6 +66,7 @@ function InvestigationScreen({
   const noEvents = events.length === 0;
   const slowStart = useAfterDelay(noEvents, SLOW_START_MS) && noEvents;
   const latest = events[events.length - 1];
+  const rows = collapseSummaryDeltas(events);
   const context: RowContext = {
     runUrl: investigation.run_url,
     owner: investigation.owner,
@@ -114,6 +122,14 @@ function InvestigationScreen({
             </div>
           ) : null}
 
+          {findings.cacheHit ? (
+            <div className="mb-3">
+              <Notice tone="info" role="status">
+                {cacheHitText(findings.cacheHit.cachedAt)}
+              </Notice>
+            </div>
+          ) : null}
+
           {slowStart ? (
             <div className="mb-3">
               <Notice tone="info" live role="status">
@@ -136,7 +152,7 @@ function InvestigationScreen({
               </div>
             ) : (
               <ol aria-label="Events">
-                {events.map((event) => (
+                {rows.map((event) => (
                   <TimelineRow key={event.seq} event={event} context={context} />
                 ))}
               </ol>

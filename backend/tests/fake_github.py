@@ -54,11 +54,12 @@ def stamp(lines_by_second: list[tuple[int, str]], base: datetime = T0) -> str:
     return "\n".join(out)
 
 
-def pytest_log(*, failed: list[tuple[str, str]] = (), passed: list[str] = (), extra_body: list[str] = (),
+def pytest_log(*, failed: list[tuple] = (), passed: list[str] = (), extra_body: list[str] = (),
                base: datetime = T0) -> str:
     """A job log whose "Run tests" step (20-40 s) holds pytest -rA output.
 
-    ``failed`` is [(test_id, message)]. Setup noise sits in earlier steps, cleanup after.
+    ``failed`` is [(test_id, message)] or [(test_id, message, body lines of that test only)];
+    ``extra_body`` goes into every failed test's section. Setup noise sits in earlier steps, cleanup after.
     """
     lines = [(1, "Current runner version: '2.330.0'"), (6, "pip install -r requirements.txt"),
              (7, "Successfully installed pytest-9.2.0"),
@@ -66,18 +67,18 @@ def pytest_log(*, failed: list[tuple[str, str]] = (), passed: list[str] = (), ex
              (21, f"collected {len(failed) + len(passed)} items")]
     if failed:
         lines.append((22, "=================================== FAILURES ==================================="))
-        for test_id, message in failed:
+        for test_id, message, *own_body in failed:
             name = test_id.split("::", 1)[1].replace("::", ".")
             path = test_id.split("::", 1)[0]
             lines += [(22, f"_____________________________ {name} _____________________________"),
                       (22, f"    def {name.split('.')[-1].split('[')[0]}():"),
                       (22, f">       {message}"),
                       (22, f"E       {message}")]
-            lines += [(22, line) for line in extra_body]
+            lines += [(22, line) for line in [*extra_body, *(own_body[0] if own_body else [])]]
             lines.append((22, f"{path}:12: AssertionError"))
     lines.append((23, "=========================== short test summary info ============================"))
     lines += [(23, f"PASSED {t}") for t in passed]
-    lines += [(23, f"FAILED {t} - {m}") for t, m in failed]
+    lines += [(23, f"FAILED {t} - {m}") for t, m, *_ in failed]
     lines.append((24, f"========================= {len(failed)} failed, {len(passed)} passed in 0.12s ========================="))
     lines.append((41, "Post job cleanup."))
     return stamp(lines, base)

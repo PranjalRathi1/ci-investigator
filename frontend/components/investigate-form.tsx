@@ -14,6 +14,8 @@ export function InvestigateForm() {
   const inputRef = useRef<HTMLInputElement>(null);
   const [url, setUrl] = useState("");
   const [problem, setProblem] = useState<string | null>(null);
+  // 429: a rate limit, the daily AI budget or "busy". Not a mistake in the URL, so not shown in red.
+  const [limited, setLimited] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
   const inputId = useId();
   const problemId = useId();
@@ -22,6 +24,7 @@ export function InvestigateForm() {
     event.preventDefault();
     const localProblem = runUrlProblem(url);
     setProblem(localProblem);
+    setLimited(null);
     if (localProblem) {
       inputRef.current?.focus();
       return;
@@ -31,6 +34,10 @@ export function InvestigateForm() {
         const created = await createInvestigation(url.trim());
         router.push(`/investigations/${created.id}`);
       } catch (error) {
+        if (error instanceof ApiError && error.status === 429) {
+          setLimited(error.message);
+          return;
+        }
         setProblem(error instanceof ApiError ? error.message : "Something went wrong. Try again.");
         inputRef.current?.focus();
       }
@@ -73,7 +80,11 @@ export function InvestigateForm() {
         </div>
 
         <div className="mt-3 min-h-9" aria-live="polite">
-          {problem ? (
+          {limited ? (
+            <Notice tone="warn" role="alert">
+              {limited}
+            </Notice>
+          ) : problem ? (
             <p id={problemId} role="alert" className="flex items-start gap-2 text-sm text-fail">
               <span className="mt-1.5 flex">
                 <StatusLamp tone="fail" />

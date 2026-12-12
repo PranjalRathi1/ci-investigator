@@ -7,7 +7,7 @@
 import type { InvestigationStatus } from "@/lib/api";
 
 /** Event types after which the stream is closed. Extend this one set when new end states appear. */
-export const TERMINAL_EVENT_TYPES: ReadonlySet<string> = new Set(["ingest_done", "error", "stopped", "interrupted"]);
+export const TERMINAL_EVENT_TYPES: ReadonlySet<string> = new Set(["report", "error", "stopped", "interrupted"]);
 
 export interface InvestigationEvent {
   seq: number;
@@ -81,7 +81,7 @@ export function strList(value: unknown): string[] {
 /** Status changes the events imply. The latest one wins over the status fetched on load. */
 const STATUS_FROM_EVENT: Record<string, InvestigationStatus> = {
   started: "running",
-  ingest_done: "completed",
+  report: "completed",
   error: "failed",
   stopped: "stopped",
   interrupted: "interrupted",
@@ -115,13 +115,149 @@ export interface FailedStepFinding {
   jobUrl: string | null;
 }
 
-/** Everything the Findings panel shows. Later: diagnosis, evidence, approval. */
+// ---------------------------------------------------------------- diagnosis, evidence, report
+
+export type Classification = "regression" | "flaky" | "suspected_flaky" | "environment" | "insufficient_evidence";
+export type Confidence = "high" | "medium" | "low";
+
+export interface RuleCheck {
+  rule: string;
+  passed: boolean;
+  detail: string;
+}
+
+/** One failing test (or failed job without tests) as the evidence rules decided it. */
+export interface FindingCard {
+  testId: string;
+  kind: "test" | "job";
+  jobName: string | null;
+  proposed: Classification | null;
+  classification: Classification;
+  confidence: Confidence | null;
+  commitSha: string | null;
+  commitUrl: string | null;
+  file: string | null;
+  lines: { start: number; end: number } | null;
+  fileUrl: string | null;
+  ruleChecks: RuleCheck[];
+  action: string;
+  explanation: string;
+  /** Other classes the AI considered for this test, and why it rejected each (at most 2). */
+  alternatives: { classification: Classification; whyRejected: string }[];
+  adjustedReason: string | null;
+  /** false while only the evidence check is in (the report adds links and the action) */
+  final: boolean;
+}
+
+export interface UsageSummary {
+  llmCalls: number;
+  toolCalls: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  costUsd: number | null;
+}
+
+export interface ReportInfo {
+  summary: string;
+  budgetLimited: boolean;
+  budgetReason: string | null;
+  usage: UsageSummary;
+  notes: string[];
+}
+
+export interface CacheHit {
+  cachedFrom: string;
+  cachedAt: string | null;
+}
+
+const CLASSIFICATIONS: ReadonlySet<string> = new Set([
+  "regression", "flaky", "suspected_flaky", "environment", "insufficient_evidence",
+]);
+
+function classification(value: unknown): Classification | null {
+  return typeof value === "string" && CLASSIFICATIONS.has(value) ? (value as Classification) : null;
+}
+
+function confidence(value: unknown): Confidence | null {
+  return value === "high" || value === "medium" || value === "low" ? value : null;
+}
+
+function num(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function ruleChecks(value: unknown): RuleCheck[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((c): c is Record<string, unknown> => !!c && typeof c === "object")
+    .map((c) => ({ rule: str(c.rule) ?? "rule", passed: c.passed === true, detail: str(c.detail) ?? "" }));
+}
+
+function alternatives(value: unknown): FindingCard["alternatives"] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((a) => {
+    const v = a && typeof a === "object" ? (a as Record<string, unknown>) : {};
+    const cls = classification(v.classification);
+    const why = str(v.why_rejected);
+    return cls && why ? [{ classification: cls, whyRejected: why }] : [];
+  });
+}
+
+function lineRange(value: unknown): FindingCard["lines"] {
+  if (!value || typeof value !== "object") return null;
+  const v = value as Record<string, unknown>;
+  return typeof v.start === "number" && typeof v.end === "number" ? { start: v.start, end: v.end } : null;
+}
+
+function cardFrom(p: Record<string, unknown>, final: boolean, explanation = ""): FindingCard | null {
+  const testId = str(p.test_id);
+  const cls = classification(p.classification);
+  if (!testId || !cls) return null;
+  return {
+    testId,
+    kind: p.kind === "job" ? "job" : "test",
+    jobName: str(p.job_name),
+    proposed: classification(p.proposed_classification),
+    classification: cls,
+    confidence: confidence(p.confidence),
+    commitSha: str(p.suspected_commit_sha),
+    commitUrl: str(p.suspected_commit_url),
+    file: str(p.suspected_file),
+    lines: lineRange(p.suspected_lines),
+    fileUrl: str(p.suspected_file_url),
+    ruleChecks: ruleChecks(p.rule_checks),
+    action: str(p.recommended_action) ?? "",
+    explanation: str(p.explanation) ?? explanation,
+    alternatives: alternatives(p.alternatives_considered),
+    adjustedReason: str(p.adjusted_reason),
+    final,
+  };
+}
+
+function usageFrom(value: unknown): UsageSummary {
+  const u = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  return {
+    llmCalls: num(u.llm_calls),
+    toolCalls: num(u.tool_calls),
+    inputTokens: num(u.input_tokens),
+    cachedInputTokens: num(u.cached_input_tokens),
+    outputTokens: num(u.output_tokens),
+    costUsd: typeof u.estimated_cost_usd === "number" ? u.estimated_cost_usd : null,
+  };
+}
+
+/** Everything the Findings panel shows. Later: approval. */
 export interface Findings {
   failingTests: string[];
   failedSteps: FailedStepFinding[];
   failedJobsCount: number | null; // known once ingest_done arrives
   errorMessage: string | null;
   stoppedMessage: string | null;
+  cards: FindingCard[];
+  summaryDraft: string; // the summary as it streams in
+  report: ReportInfo | null;
+  cacheHit: CacheHit | null;
 }
 
 export function deriveFindings(events: InvestigationEvent[]): Findings {
@@ -130,6 +266,11 @@ export function deriveFindings(events: InvestigationEvent[]): Findings {
   let failedJobsCount: number | null = null;
   let errorMessage: string | null = null;
   let stoppedMessage: string | null = null;
+  let cards: FindingCard[] = [];
+  let summaryDraft = "";
+  let report: ReportInfo | null = null;
+  let cacheHit: CacheHit | null = null;
+  const explanations = new Map<string, string>();
 
   for (const event of events) {
     const p = event.payload;
@@ -156,9 +297,146 @@ export function deriveFindings(events: InvestigationEvent[]): Findings {
       case "interrupted":
         stoppedMessage = str(p.message);
         break;
+      case "cache_hit":
+        cacheHit = { cachedFrom: str(p.cached_from_investigation_id) ?? "", cachedAt: str(p.cached_at) };
+        break;
+      case "diagnosis_proposed":
+        if (Array.isArray(p.tests)) {
+          for (const t of p.tests as Record<string, unknown>[]) {
+            const id = str(t?.test_id);
+            if (id) explanations.set(id, str(t.explanation) ?? "");
+          }
+        }
+        break;
+      case "evidence_check": {
+        const card = cardFrom(p, false, explanations.get(str(p.test_id) ?? "") ?? "");
+        if (card) cards = [...cards.filter((c) => c.testId !== card.testId), card];
+        break;
+      }
+      case "report_delta":
+        summaryDraft += str(p.text) ?? "";
+        break;
+      case "report": {
+        const list = Array.isArray(p.findings) ? (p.findings as Record<string, unknown>[]) : [];
+        cards = list.map((f) => cardFrom(f, true)).filter((c): c is FindingCard => c !== null);
+        report = {
+          summary: str(p.summary) ?? "",
+          budgetLimited: p.budget_limited === true,
+          budgetReason: str(p.budget_reason),
+          usage: usageFrom(p.usage),
+          notes: strList(p.notes),
+        };
+        break;
+      }
     }
   }
-  return { failingTests, failedSteps, failedJobsCount, errorMessage, stoppedMessage };
+  return {
+    failingTests, failedSteps, failedJobsCount, errorMessage, stoppedMessage, cards, summaryDraft, report, cacheHit,
+  };
+}
+
+/**
+ * The summary streams as many small report_delta events. The timeline shows them as ONE row that grows
+ * (at the first delta's place); once the final report is in, that row is dropped (the report row has it).
+ */
+export function collapseSummaryDeltas(events: InvestigationEvent[]): InvestigationEvent[] {
+  const deltas = events.filter((e) => e.type === "report_delta");
+  if (deltas.length === 0) return events;
+  if (events.some((e) => e.type === "report")) return events.filter((e) => e.type !== "report_delta");
+  const merged: InvestigationEvent = {
+    ...deltas[0],
+    payload: { text: deltas.map((e) => str(e.payload.text) ?? "").join("") },
+  };
+  return events.filter((e) => e.type !== "report_delta" || e === deltas[0]).map((e) => (e === deltas[0] ? merged : e));
+}
+
+// ---------------------------------------------------------------- display helpers
+
+/**
+ * A rule check's `passed` says whether the CONDITION named by its rule id holds; `detail` is the fact observed.
+ * So the mark goes with the condition, and the fact follows as evidence.
+ */
+const RULE_LABELS: Record<string, string> = {
+  "environment.failed_before_tests": "Failed before any test ran",
+  "environment.setup_error_pattern": "Install/setup error in the log",
+  "flaky.test_history": "Test history available",
+  "flaky.same_sha_pass_and_fail": "Passed and failed on the same commit",
+  "flaky.unexplained_failures_on_2_or_more_commits": "Unexplained failures on 2 or more commits",
+  "flaky.failed_on_2_or_more_commits": "Failed on 2 or more commits", // rules v1 (older reports)
+  "flaky.failure_rate_5_to_60_percent": "Failure rate between 5% and 60%",
+  "flaky.test_file_unchanged": "Test file unchanged",
+  "regression.last_green_run_exists": "A green run exists before this one",
+  "regression.suspected_file_in_green_to_red_diff": "Suspected file changed since the last green run",
+  "regression.file_in_traceback_or_imported_by_test": "Suspected file in the traceback or imported by the test",
+  "regression.stable_before_window": "Passed in 3+ runs in a row before the window",
+  "regression.never_failed_before_window": "Never failed at or before the last green run", // rules v1
+  "regression.suspected_commit_in_window (info)": "Suspected commit is in that window (info only)",
+};
+
+export function ruleLabel(rule: string): string {
+  return RULE_LABELS[rule] ?? rule.replaceAll("_", " ");
+}
+
+/** The classification a rule tests, from its name: "regression.stable_before_window" → "regression". */
+export function ruleFamily(rule: string): string {
+  return rule.split(".")[0];
+}
+
+/** Rule checks for the card: the rules of the final class first (suspected flaky uses the flaky rules;
+ * insufficient evidence shows the rules of the class the AI proposed), then the others, grouped. */
+export function groupRuleChecks(card: FindingCard): {
+  family: string | null;
+  primary: RuleCheck[];
+  others: { family: string; checks: RuleCheck[] }[];
+} {
+  const familyOf = (c: Classification | null) =>
+    c === "suspected_flaky" ? "flaky" : c === "insufficient_evidence" ? null : c;
+  const family = familyOf(card.classification) ?? familyOf(card.proposed);
+  const primary = card.ruleChecks.filter((c) => ruleFamily(c.rule) === family);
+  if (family === null || primary.length === 0) return { family: null, primary: card.ruleChecks, others: [] };
+  const others: { family: string; checks: RuleCheck[] }[] = [];
+  for (const check of card.ruleChecks) {
+    const name = ruleFamily(check.rule);
+    if (name === family) continue;
+    const group = others.find((g) => g.family === name);
+    if (group) group.checks.push(check);
+    else others.push({ family: name, checks: [check] });
+  }
+  return { family, primary, others };
+}
+
+export const CLASSIFICATION_DISPLAY: Record<Classification, { label: string; tone: "fail" | "warn" | "env" | "info" }> = {
+  regression: { label: "Regression", tone: "fail" },
+  flaky: { label: "Flaky", tone: "warn" },
+  suspected_flaky: { label: "Suspected flaky", tone: "warn" },
+  environment: { label: "Environment", tone: "env" },
+  insufficient_evidence: { label: "Insufficient evidence", tone: "info" },
+};
+
+/** The recommended action as text (the buttons for it come in the next step). */
+export function actionText(action: string): string {
+  switch (action) {
+    case "fix":
+      return "Fix the code (a draft fix PR will be offered in a later step).";
+    case "rerun":
+      return "Re-run the failed jobs.";
+    case "human review":
+      return "Needs a human review: the evidence doesn't settle it.";
+    default:
+      return action.startsWith("none") ? "No code change: fix the setup problem." : action;
+  }
+}
+
+/** "N AI calls · N tool calls · ~X tokens · ~$Y" (cost only when prices are configured). */
+export function usageLine(usage: UsageSummary): string {
+  const parts = [
+    `${usage.llmCalls} AI ${usage.llmCalls === 1 ? "call" : "calls"}`,
+    `${usage.toolCalls} tool ${usage.toolCalls === 1 ? "call" : "calls"}`,
+    `~${(usage.inputTokens + usage.outputTokens).toLocaleString("en-US")} tokens`,
+  ];
+  if (usage.costUsd === 0) parts.push("$0");
+  else if (usage.costUsd !== null) parts.push(`~$${usage.costUsd.toFixed(usage.costUsd < 0.01 ? 4 : 2)}`);
+  return parts.join(" · ");
 }
 
 /** Link to a job log, opened at the failed step when its number is known. */

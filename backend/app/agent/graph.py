@@ -1,0 +1,478 @@
+"""The investigation graph (LangGraph). thread_id = investigation id.
+
+    START → ingest ─(no failed jobs)──────────────────────────────┐
+              │                                                   │
+              ▼                                                   │
+            agent ⇄ tools   (MCP tools; budget + call limits)     │
+              │                                                   │
+              ▼                                                   │
+           diagnose   (1 structured-output call; skipped when over budget)
+              │                                                   │
+              ▼                                                   │
+         evidence_gate  (pure Python rules decide; zero LLM)      │
+              │                                                   │
+              ▼                                                   ▼
+            report   (summary: 1 streamed call or a template) → END
+
+Every node appends events for the UI. The model never sees more than 3000 characters of a tool
+result; the full payload stays in the state for the UI and the gate. Repeated identical tool calls
+are not run again. Hidden reasoning is never streamed: only tool calls, results and the final text.
+"""
+
+import asyncio
+import json
+import operator
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Annotated, Any, TypedDict
+
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+
+from app.agent import budget as b
+from app.agent.llm import LiveLLMDisabled, ModelFactory, call_with_retry
+from app.agent.prompts import (
+    DIAGNOSE_INSTRUCTION,
+    SUMMARY_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+    TOOL_RESULT_MAX_CHARS,
+    context_message,
+    summary_message,
+    truncate,
+)
+from app.agent.schemas import Diagnosis, Finding, Report, TestDiagnosis, Usage
+from app.agent.version import AGENT_VERSION
+from app.db import repo
+from app.mcp_server.log_cache import LogCache
+from app.mcp_server.registry import GitHubFactory
+from app.mcp_server.server import CACHE_FLAG
+from app.mcp_server.tool_cache import ToolCache, cached_run_tool, call_key
+from app.pipeline.ingest import ingest_run
+from app.rules.evidence import EvidenceSource, decide, gather_facts
+
+MAX_SUBJECTS = 8  # failing tests analysed per investigation (each one costs history lookups)
+UI_PAYLOAD_MAX_CHARS = 2000
+UI_SUMMARY_MAX_CHARS = 300
+SUMMARY_MAX_WORDS = 120
+SUMMARY_PROMPT_CHARS_ESTIMATE = 3000
+DUPLICATE_CALL_TEXT = "(already retrieved above)"
+
+
+@dataclass
+class AgentDeps:
+    model_factory: ModelFactory
+    model_name: str
+    tools: list[BaseTool]  # the MCP tools, from langchain-mcp-adapters
+    github_factory: GitHubFactory  # ingest
+    verifier_github: GitHubFactory  # read-only client for the gate's own tool calls
+    log_cache: LogCache
+    tool_cache: ToolCache | None
+    limits: b.BudgetLimits
+    prices: b.Prices | None = None
+    report_delta_seconds: float = 0.5
+    retry_sleep: Any = asyncio.sleep
+    _models: dict = field(default_factory=dict)
+
+    def model(self, role: str, max_tokens: int):
+        if role not in self._models:
+            self._models[role] = self.model_factory(role, max_tokens)
+        return self._models[role]
+
+
+class State(TypedDict, total=False):
+    investigation_id: str
+    facts: dict
+    subjects: list[dict]
+    subjects_skipped: int
+    messages: Annotated[list[AnyMessage], add_messages]
+    tool_results: Annotated[list[dict], operator.add]
+    usage: dict
+    budget_limited: bool
+    budget_reason: str | None
+    agent_stop: str | None
+    tool_limit_reached: bool
+    diagnosis: dict | None
+    notes: Annotated[list[str], operator.add]
+    findings: list[dict]
+
+
+# ---------------------------------------------------------------- helpers
+
+def build_subjects(facts: dict) -> list[dict]:
+    """One subject per failing test (first job that reports it), plus one per failed job without tests."""
+    subjects, seen = [], set()
+    for job in facts["jobs"]:
+        base = {"job_id": job["job_id"], "job_name": job["job_name"], "step_name": job["step_name"]}
+        for test_id in job["failing_tests"]:
+            if test_id not in seen:
+                seen.add(test_id)
+                subjects.append({"id": test_id, "kind": "test", **base})
+        if not job["failing_tests"]:
+            subjects.append({"id": f"job {job['job_name']}: {job['step_name'] or 'no failed step'}",
+                             "kind": "job", **base})
+    return subjects
+
+
+def _chars(messages: list[AnyMessage]) -> int:
+    total = 0
+    for m in messages:
+        total += len(m.content) if isinstance(m.content, str) else len(json.dumps(m.content))
+        for call in getattr(m, "tool_calls", None) or []:
+            total += len(json.dumps(call.get("args", {}))) + len(call.get("name", ""))
+    return total
+
+
+def _text_of(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(block.get("text", "") if isinstance(block, dict) else str(block) for block in content)
+    return str(content)
+
+
+def _parse_tool_text(text: str) -> tuple[dict, str | None]:
+    """(payload, cache flag). Non-JSON text (a transport error) becomes an error payload."""
+    try:
+        payload = json.loads(text)
+        if not isinstance(payload, dict):
+            raise ValueError
+    except ValueError:
+        return {"error": {"code": "tool_error", "message": truncate(text, 500)}}, None
+    flag = payload.pop(CACHE_FLAG, None)
+    return payload, flag
+
+
+def summarize_result(tool: str, payload: dict) -> str:
+    """One line for the timeline (≤300 chars)."""
+    if "error" in payload:
+        err = payload["error"]
+        return truncate(f"{err.get('code', 'error')}: {err.get('message', '')}", UI_SUMMARY_MAX_CHARS)
+    data = payload.get("data") or {}
+    if tool == "get_failed_run_summary":
+        tests = data.get("failing_tests") or []
+        text = f"{data.get('failed_job_count', 0)} failed job(s); failing tests: {', '.join(tests[:4]) or 'none'}"
+        if len(tests) > 4:
+            text += f" (+{len(tests) - 4} more)"
+    elif tool == "get_log_excerpt":
+        text = f"{data.get('lines_returned', 0)} lines of job {data.get('job_name')!r}"
+        if data.get("test_id"):
+            text += ", test section found" if data.get("test_section_found") else ", test section not found"
+    elif tool == "compare_commits":
+        green = data.get("last_green_run")
+        window = data.get("window") or {}
+        text = (f"last green run {green['run_id']} ({green['head_sha'][:7]}); {window.get('total_commits', 0)} "
+                f"commit(s), {window.get('files_changed', 0)} file(s) changed; "
+                f"{data.get('red_runs_skipped', 0)} red run(s) skipped") if green else \
+            (data.get("message") or "no green run before this one")
+    elif tool == "get_file_snippet":
+        sym = data.get("symbol")
+        where = f"{sym['name']} (lines {sym['start_line']}–{sym['end_line']})" if sym else \
+            f"lines {data.get('start_line')}–{data.get('end_line')}"
+        text = f"{data.get('path')} {where} at {str(data.get('ref', ''))[:12]}"
+    elif tool == "get_test_history":
+        window = data.get("window") or {}
+        rate = (data.get("per_commit") or {}).get("failure_rate")
+        text = (f"{window.get('runs', 0)} runs / {window.get('attempts', 0)} attempts: "
+                f"{data.get('outcome_counts')}; per-commit failure rate "
+                f"{'n/a' if rate is None else f'{rate:.0%}'}; same commit pass+fail: "
+                f"{len(data.get('same_sha_pass_and_fail') or [])}")
+    else:
+        text = "ok"
+    return truncate(text, UI_SUMMARY_MAX_CHARS)
+
+
+def _ui_payload(payload: dict) -> str:
+    return truncate(json.dumps(payload, ensure_ascii=False, indent=1), UI_PAYLOAD_MAX_CHARS)
+
+
+def _cap_words(text: str, limit: int) -> str:
+    words = text.split()
+    return text.strip() if len(words) <= limit else " ".join(words[:limit]) + " …"
+
+
+def template_summary(findings: list[dict]) -> str:
+    if not findings:
+        return "The latest attempt of this run has no failed jobs, so there is nothing to diagnose."
+    parts = []
+    for f in findings:
+        conf = f" ({f['confidence']} confidence)" if f.get("confidence") else ""
+        parts.append(f"{f['test_id']}: {f['classification'].replace('_', ' ')}{conf}, "
+                     f"action: {f['recommended_action']}")
+    return _cap_words(f"{len(findings)} subject(s) analysed. " + "; ".join(parts) + ".", SUMMARY_MAX_WORDS)
+
+
+# ---------------------------------------------------------------- the graph
+
+def build_graph(deps: AgentDeps, checkpointer: Any = None):
+    limits = deps.limits
+    tools_by_name = {t.name: t for t in deps.tools}
+    tool_schema_chars = sum(len(json.dumps(t.args_schema if isinstance(t.args_schema, dict)
+                                           else t.get_input_schema().model_json_schema())) + len(t.description or "")
+                            for t in deps.tools)
+
+    async def emit(state: State, type_: str, payload: dict) -> None:
+        await repo.append_event(uuid.UUID(state["investigation_id"]), type_, payload)
+
+    async def record(state: State, node: str, usage: dict, message: Any, prompt_chars: int,
+                     output_chars: int) -> dict:
+        inp, cached, out = b.usage_from(message, prompt_chars, output_chars)
+        await repo.record_llm_usage(uuid.UUID(state["investigation_id"]), node, deps.model_name, inp, cached, out)
+        return b.add_usage(usage, inp, cached, out)
+
+    # -- 1. ingest
+    async def ingest(state: State) -> dict:
+        facts = await ingest_run(uuid.UUID(state["investigation_id"]), deps.github_factory)
+        subjects = build_subjects(facts)
+        return {"facts": facts, "subjects": subjects[:MAX_SUBJECTS],
+                "subjects_skipped": max(0, len(subjects) - MAX_SUBJECTS),
+                "usage": b.empty_usage(), "budget_limited": False, "budget_reason": None,
+                "agent_stop": None, "tool_limit_reached": False, "diagnosis": None, "findings": [],
+                "notes": ([f"Only the first {MAX_SUBJECTS} of {len(subjects)} failing tests were analysed."]
+                          if len(subjects) > MAX_SUBJECTS else [])}
+
+    def after_ingest(state: State) -> str:
+        return "agent" if state["subjects"] else "report"
+
+    # -- 2. agent ⇄ tools
+    async def agent(state: State, config: RunnableConfig) -> dict:
+        new: list[AnyMessage] = []
+        if not state.get("messages"):
+            new = [SystemMessage(SYSTEM_PROMPT), HumanMessage(context_message(state["facts"], state["subjects"]))]
+        convo = list(state.get("messages") or []) + new
+        prompt_chars = _chars(convo) + tool_schema_chars
+        estimate = b.estimate_tokens(prompt_chars, limits.max_output_tokens_agent_step)
+        reserve = (b.estimate_tokens(prompt_chars + len(DIAGNOSE_INSTRUCTION), limits.max_output_tokens_diagnose)
+                   + b.estimate_tokens(SUMMARY_PROMPT_CHARS_ESTIMATE, limits.max_output_tokens_summary))
+        reason = b.check_call(state["usage"], estimate, await repo.tokens_used_today(), limits,
+                              reserve_tokens=reserve, reserve_calls=2)
+        if reason:
+            stop = f"Stopped gathering evidence to keep room for the diagnosis: {reason}"
+            await emit(state, "agent_done", {"reason": stop, **_counts(state["usage"])})
+            return {"messages": new, "agent_stop": stop, "notes": [stop]}
+
+        model = deps.model("agent", limits.max_output_tokens_agent_step).bind_tools(deps.tools)
+        ai: AIMessage = await call_with_retry(lambda: model.ainvoke(convo, config), what="agent step",
+                                              sleep=deps.retry_sleep)
+        usage = await record(state, "agent", state["usage"], ai, prompt_chars, len(_text_of(ai.content)))
+        if not ai.tool_calls:
+            await emit(state, "agent_done", {"reason": "Enough evidence gathered.", **_counts(usage)})
+        return {"messages": new + [ai], "usage": usage}
+
+    def after_agent(state: State) -> str:
+        if state.get("agent_stop"):
+            return "diagnose"
+        last = state["messages"][-1]
+        return "tools" if isinstance(last, AIMessage) and last.tool_calls else "diagnose"
+
+    async def tools(state: State, config: RunnableConfig) -> dict:
+        ai: AIMessage = state["messages"][-1]
+        usage = dict(state["usage"])
+        seen = {call_key(r["tool"], r["args"]) for r in state.get("tool_results") or []}
+        messages, results, limit_hit = [], [], False
+        for call in ai.tool_calls:
+            name, args, call_id = call["name"], call.get("args") or {}, call["id"]
+            await emit(state, "agent_step", {"tool": name, "args": args})
+            key = call_key(name, args)
+            if key in seen:
+                messages.append(ToolMessage(DUPLICATE_CALL_TEXT, tool_call_id=call_id, name=name))
+                await emit(state, "tool_result", {"tool": name, "ok": True, "cache_hit": True, "duplicate": True,
+                                                  "summary": "Same call as before: not run again.", "payload": ""})
+                continue
+            if usage["tool_calls"] >= limits.max_tool_calls_per_investigation:
+                limit_hit = True
+                text = (f"Not run: the limit of {limits.max_tool_calls_per_investigation} tool calls per "
+                        "investigation is reached. Answer with the evidence above.")
+                messages.append(ToolMessage(text, tool_call_id=call_id, name=name, status="error"))
+                await emit(state, "tool_result", {"tool": name, "ok": False, "cache_hit": False,
+                                                  "summary": text, "payload": ""})
+                continue
+            tool = tools_by_name.get(name)
+            if tool is None:
+                payload, flag = {"error": {"code": "unknown_tool", "message": f"No tool named {name!r}."}}, None
+            else:
+                try:
+                    reply = await tool.ainvoke({"type": "tool_call", "name": name, "args": args, "id": call_id},
+                                               config)
+                    payload, flag = _parse_tool_text(_text_of(reply.content))
+                    if getattr(reply, "status", "success") == "error" and "error" not in payload:
+                        payload = {"error": {"code": "tool_error", "message": truncate(_text_of(reply.content), 500)}}
+                except Exception as exc:  # transport failure: report it to the model, never crash the graph
+                    payload, flag = {"error": {"code": "tool_unavailable",
+                                               "message": f"The tool could not be reached ({type(exc).__name__})."}}, None
+            ok = "error" not in payload
+            usage["tool_calls"] += 1
+            seen.add(key)
+            messages.append(ToolMessage(truncate(json.dumps(payload, ensure_ascii=False), TOOL_RESULT_MAX_CHARS),
+                                        tool_call_id=call_id, name=name, status="success" if ok else "error"))
+            results.append({"tool": name, "args": args, "payload": payload, "ok": ok,
+                            "cache_hit": flag == "hit", "source": "agent"})
+            await emit(state, "tool_result", {"tool": name, "ok": ok, "cache_hit": flag == "hit",
+                                              "summary": summarize_result(name, payload),
+                                              "payload": _ui_payload(payload)})
+        update: dict = {"messages": messages, "tool_results": results, "usage": usage}
+        if limit_hit:
+            stop = f"Tool-call limit reached ({limits.max_tool_calls_per_investigation})."
+            update.update(tool_limit_reached=True, agent_stop=stop, notes=[stop])
+            await emit(state, "agent_done", {"reason": stop, **_counts(usage)})
+        return update
+
+    def after_tools(state: State) -> str:
+        return "diagnose" if state.get("tool_limit_reached") else "agent"
+
+    # -- 3. diagnose
+    async def diagnose(state: State, config: RunnableConfig) -> dict:
+        convo = list(state["messages"]) + [HumanMessage(DIAGNOSE_INSTRUCTION)]
+        prompt_chars = _chars(convo) + len(json.dumps(Diagnosis.model_json_schema()))
+        estimate = b.estimate_tokens(prompt_chars, limits.max_output_tokens_diagnose)
+        reason = b.check_call(state["usage"], estimate, await repo.tokens_used_today(), limits)
+        if reason:
+            await emit(state, "budget_limited", {"node": "diagnose", "reason": reason})
+            return {"budget_limited": True, "budget_reason": reason, "diagnosis": None}
+
+        model = deps.model("diagnose", limits.max_output_tokens_diagnose).with_structured_output(
+            Diagnosis, method="json_schema", strict=True, include_raw=True)
+        result = await call_with_retry(lambda: model.ainvoke(convo, config), what="diagnosis",
+                                       sleep=deps.retry_sleep)
+        raw = result["raw"]
+        usage = await record(state, "diagnose", state["usage"], raw, prompt_chars, len(_text_of(raw.content)))
+        parsed: Diagnosis | None = result.get("parsed")
+        if parsed is None:
+            note = "The AI's diagnosis could not be parsed; every test is judged by the rules alone."
+            await emit(state, "diagnosis_proposed", {"tests": [], "error": note})
+            return {"usage": usage, "diagnosis": None, "notes": [note]}
+        ids = {s["id"] for s in state["subjects"]}
+        tests = list({t.test_id: t for t in parsed.tests if t.test_id in ids}.values())
+        await emit(state, "diagnosis_proposed", {"tests": [t.model_dump() for t in tests]})
+        return {"usage": usage, "diagnosis": {"tests": [t.model_dump() for t in tests]}}
+
+    # -- 4. evidence gate (no LLM)
+    async def evidence_gate(state: State) -> dict:
+        facts = state["facts"]
+        usage = dict(state["usage"])
+        verifier_results: list[dict] = []
+
+        async def fetch(tool: str, args: dict) -> dict | None:
+            text, is_error, hit = await cached_run_tool(tool, args, deps.verifier_github, deps.log_cache,
+                                                        deps.tool_cache)
+            payload, _ = _parse_tool_text(text)
+            usage["verifier_tool_calls"] += 1
+            verifier_results.append({"tool": tool, "args": args, "payload": payload, "ok": not is_error,
+                                     "cache_hit": hit, "source": "verifier"})
+            await emit(state, "tool_result", {"tool": tool, "ok": not is_error, "cache_hit": hit, "by": "verifier",
+                                              "summary": summarize_result(tool, payload),
+                                              "payload": _ui_payload(payload)})
+            return None if is_error else payload
+
+        known = list(state.get("tool_results") or [])
+        source = EvidenceSource(facts["owner"], facts["repo"], known, fetch)
+        proposals = {t["test_id"]: TestDiagnosis.model_validate(t) for t in (state.get("diagnosis") or {}).get("tests", [])}
+        jobs = {j["job_id"]: j for j in facts["jobs"]}
+        findings = []
+        for subject in state["subjects"]:
+            proposal = proposals.get(subject["id"])
+            gathered = await gather_facts(subject, jobs.get(subject["job_id"]), facts["run"], proposal, source,
+                                          facts["run_id"])
+            source.known = known + verifier_results
+            if proposal is None:
+                gathered.notes.append(f"budget limited: {state['budget_reason']}" if state.get("budget_limited")
+                                      else "the AI gave no diagnosis for it")
+            finding: Finding = decide(gathered, proposal, owner=facts["owner"], repo=facts["repo"],
+                                      head_sha=facts["run"]["head_sha"])
+            findings.append(finding.model_dump())
+            await emit(state, "evidence_check", {
+                "test_id": finding.test_id, "proposed_classification": finding.proposed_classification,
+                "classification": finding.classification, "confidence": finding.confidence,
+                "rule_checks": [c.model_dump() for c in finding.rule_checks],
+                "alternatives_considered": [a.model_dump() for a in finding.alternatives_considered],
+                "adjusted_reason": finding.adjusted_reason, "fetched_by_verifier": finding.fetched_by_verifier,
+            })
+        return {"findings": findings, "tool_results": verifier_results, "usage": usage}
+
+    # -- 5. report
+    async def report(state: State, config: RunnableConfig) -> dict:
+        facts = state["facts"]
+        findings = state.get("findings") or []
+        usage = dict(state.get("usage") or b.empty_usage())
+        notes = list(state.get("notes") or [])
+        summary, source = template_summary(findings), "template"
+        if findings and state.get("budget_limited"):
+            notes.append("Template summary: the investigation is budget-limited, so no further AI calls are made.")
+        elif findings:
+            compact = {"findings": [{k: f[k] for k in ("test_id", "classification", "confidence",
+                                                       "recommended_action", "suspected_file", "adjusted_reason")}
+                                    for f in findings], "budget_limited": state.get("budget_limited", False)}
+            prompt = [SystemMessage(SUMMARY_SYSTEM_PROMPT), HumanMessage(summary_message(compact))]
+            prompt_chars = _chars(prompt)
+            estimate = b.estimate_tokens(prompt_chars, limits.max_output_tokens_summary)
+            reason = b.check_call(usage, estimate, await repo.tokens_used_today(), limits)
+            if reason:
+                notes.append(f"Template summary instead of an AI summary: {reason}")
+            else:
+                try:
+                    text, usage = await _stream_summary(state, prompt, prompt_chars, usage, config)
+                    summary, source = _cap_words(text, SUMMARY_MAX_WORDS), "llm"
+                except LiveLLMDisabled:
+                    raise
+                except Exception as exc:
+                    notes.append(f"Template summary instead of an AI summary: the call failed ({type(exc).__name__}).")
+
+        run = facts["run"]
+        result = Report(
+            owner=facts["owner"], repo=facts["repo"], run_id=facts["run_id"], run_attempt=run["run_attempt"],
+            head_sha=run["head_sha"], findings=[Finding.model_validate(f) for f in findings], summary=summary,
+            summary_source=source, budget_limited=bool(state.get("budget_limited")),
+            budget_reason=state.get("budget_reason"),
+            usage=Usage(**usage, estimated_cost_usd=b.estimated_cost_usd(usage, deps.prices),
+                        budget_limited=bool(state.get("budget_limited")), budget_reason=state.get("budget_reason")),
+            agent_version=AGENT_VERSION, model=deps.model_name, notes=notes,
+        )
+        investigation_id = uuid.UUID(state["investigation_id"])
+        await emit(state, "report", result.model_dump())
+        if not result.budget_limited:
+            inv = await repo.get_investigation(investigation_id)
+            if inv and inv.get("cache_key"):
+                await repo.put_investigation_cache(inv["cache_key"], investigation_id)
+        await repo.set_status(investigation_id, "completed")
+        return {"usage": usage}
+
+    async def _stream_summary(state: State, prompt: list, prompt_chars: int, usage: dict,
+                              config: RunnableConfig) -> tuple[str, dict]:
+        model = deps.model("summary", limits.max_output_tokens_summary)
+        text, pending, total = "", "", None
+        last_emit = time.monotonic()
+        async for chunk in model.astream(prompt, config):
+            total = chunk if total is None else total + chunk
+            piece = _text_of(chunk.content)
+            text += piece
+            pending += piece
+            if pending and time.monotonic() - last_emit >= deps.report_delta_seconds:
+                await emit(state, "report_delta", {"text": pending})
+                pending, last_emit = "", time.monotonic()
+        if pending:
+            await emit(state, "report_delta", {"text": pending})
+        usage = await record(state, "summary", usage, total, prompt_chars, len(text))
+        return text, usage
+
+    graph = StateGraph(State)
+    graph.add_node("ingest", ingest)
+    graph.add_node("agent", agent)
+    graph.add_node("tools", tools)
+    graph.add_node("diagnose", diagnose)
+    graph.add_node("evidence_gate", evidence_gate)
+    graph.add_node("report", report)
+    graph.add_edge(START, "ingest")
+    graph.add_conditional_edges("ingest", after_ingest, ["agent", "report"])
+    graph.add_conditional_edges("agent", after_agent, ["tools", "diagnose"])
+    graph.add_conditional_edges("tools", after_tools, ["agent", "diagnose"])
+    graph.add_edge("diagnose", "evidence_gate")
+    graph.add_edge("evidence_gate", "report")
+    graph.add_edge("report", END)
+    return graph.compile(checkpointer=checkpointer)
+
+
+def _counts(usage: dict) -> dict:
+    return {"llm_calls": usage["llm_calls"], "tool_calls": usage["tool_calls"]}

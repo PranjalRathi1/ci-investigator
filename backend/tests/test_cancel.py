@@ -1,4 +1,4 @@
-"""POST /investigations/{id}/cancel and cancellation handling in run_ingest. No DB: repo is faked."""
+"""POST /investigations/{id}/cancel and cancellation handling in run_guarded. No DB: repo is faked."""
 
 import asyncio
 import uuid
@@ -56,13 +56,14 @@ def post_cancel(main):
     return call()
 
 
-def blocking_ingest(monkeypatch, started: asyncio.Event):
-    async def fake_ingest(investigation_id):
+def blocking_work(investigation_id, started: asyncio.Event):
+    """An investigation that starts, then runs until cancelled."""
+    async def work():
         await ingest.repo.set_status(investigation_id, "running")
         await ingest.repo.append_event(investigation_id, "started", {})
         started.set()
-        await asyncio.Event().wait()  # runs until cancelled
-    monkeypatch.setattr(ingest, "_ingest", fake_ingest)
+        await asyncio.Event().wait()
+    return work
 
 
 def test_cancel_running_investigation_stops_it_and_is_idempotent(monkeypatch, main, fake):
@@ -70,8 +71,7 @@ def test_cancel_running_investigation_stops_it_and_is_idempotent(monkeypatch, ma
 
     async def scenario():
         started = asyncio.Event()
-        blocking_ingest(monkeypatch, started)
-        task = asyncio.create_task(main.run_ingest(INV_ID))
+        task = asyncio.create_task(ingest.run_guarded(INV_ID, blocking_work(INV_ID, started)))
         main._tasks[INV_ID] = task
         await started.wait()
         assert fake.status(INV_ID) == "running"
@@ -135,8 +135,7 @@ def test_shutdown_cancellation_marks_interrupted_not_running(monkeypatch, main, 
 
     async def scenario():
         started = asyncio.Event()
-        blocking_ingest(monkeypatch, started)
-        task = asyncio.create_task(ingest.run_ingest(INV_ID))
+        task = asyncio.create_task(ingest.run_guarded(INV_ID, blocking_work(INV_ID, started)))
         await started.wait()
         task.cancel()  # no request_stop(): this is a server shutdown
         await asyncio.gather(task, return_exceptions=True)

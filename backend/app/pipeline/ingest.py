@@ -1,5 +1,9 @@
 """Ingest: fetch the failed run, find the failed step of each failed job, and extract
 a redacted error excerpt plus the failing test ids. Every step appends an event.
+The agent graph's first node calls ingest_run() and keeps the returned facts in its state.
+
+run_guarded() wraps a whole investigation: it records stopped / interrupted / failed,
+so nothing is ever left on 'running'.
 
 Terminal events are appended BEFORE the terminal status is set. The SSE endpoint
 reads the status before the events, so once it sees a terminal status it is
@@ -9,11 +13,20 @@ guaranteed to also see the last event.
 import asyncio
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
+from typing import Any
 
 from app.config import ConfigError, get_settings
 from app.db import repo
 from app.github.client import GitHubClient, GitHubError, parse_run_url
-from app.github.log_extract import extract_error_excerpt, parse_pytest_results, redact, step_log_lines
+from app.github.log_extract import (
+    extract_error_excerpt,
+    has_pytest_output,
+    parse_pytest_results,
+    redact,
+    step_log_lines,
+)
 from app.github.models import Job, Step
 
 log = logging.getLogger(__name__)
@@ -30,7 +43,11 @@ INTERRUPTED_MESSAGE = "The server stopped before the investigation finished."
 _stop_requested: set[uuid.UUID] = set()
 
 
-class IngestError(Exception):
+class ReadableError(Exception):
+    """An expected failure whose message is safe and useful to show in the UI."""
+
+
+class IngestError(ReadableError):
     """A readable reason the ingest could not continue."""
 
 
@@ -41,7 +58,7 @@ def request_stop(investigation_id: uuid.UUID) -> None:
 
 def clear_stop_request(investigation_id: uuid.UUID) -> None:
     """Forget a Stop request. Needed when the task was cancelled before it started,
-    because then run_ingest never runs and cannot clear the mark itself."""
+    because then run_guarded never runs and cannot clear the mark itself."""
     _stop_requested.discard(investigation_id)
 
 
@@ -50,9 +67,10 @@ def first_failed_step(job: Job) -> Step | None:
     return min(failed, key=lambda s: s.number) if failed else None
 
 
-async def run_ingest(investigation_id: uuid.UUID) -> None:
+async def run_guarded(investigation_id: uuid.UUID, work: Callable[[], Awaitable[None]]) -> None:
+    """Run one investigation's work; record how it ended if it did not complete normally."""
     try:
-        await _ingest(investigation_id)
+        await work()
     except asyncio.CancelledError:
         # Never leave the status on 'running': record why we stopped, then re-raise.
         if investigation_id in _stop_requested:
@@ -60,22 +78,31 @@ async def run_ingest(investigation_id: uuid.UUID) -> None:
         else:  # server shutting down
             await _finish_quietly(investigation_id, "interrupted", "interrupted", INTERRUPTED_MESSAGE)
         raise
-    except _EXPECTED_ERRORS as exc:
-        log.warning("ingest %s failed: %s", investigation_id, _readable(exc))
-        await _finish_quietly(investigation_id, "failed", "error", _readable(exc))
     except Exception as exc:
-        log.exception("ingest %s failed", investigation_id)
-        await _finish_quietly(investigation_id, "failed", "error", _readable(exc))
+        cause = _unwrap(exc)
+        if isinstance(cause, _EXPECTED_ERRORS):
+            log.warning("investigation %s failed: %s", investigation_id, _readable(cause))
+        else:
+            log.exception("investigation %s failed", investigation_id)
+        await _finish_quietly(investigation_id, "failed", "error", _readable(cause))
     finally:
         clear_stop_request(investigation_id)
 
 
-async def _ingest(investigation_id: uuid.UUID) -> None:
+def default_github() -> AbstractAsyncContextManager[GitHubClient]:
+    return GitHubClient(get_settings("GITHUB_READ_TOKEN", "DEMO_REPO"))
+
+
+async def ingest_run(investigation_id: uuid.UUID,
+                     github_factory: Callable[[], AbstractAsyncContextManager[Any]] = default_github) -> dict:
+    """Emit started, run_summary, failed_step, log_excerpt and ingest_done; return the facts.
+
+    Sets the status to 'running' but never to a final status: the caller does that.
+    """
     inv = await repo.get_investigation(investigation_id)
     if inv is None:
         raise IngestError("Investigation not found.")
     owner, repo_name, run_id, job_id = parse_run_url(inv["run_url"])
-    settings = get_settings("GITHUB_READ_TOKEN", "DEMO_REPO")
 
     # 1. started
     await repo.set_status(investigation_id, "running")
@@ -83,10 +110,10 @@ async def _ingest(investigation_id: uuid.UUID) -> None:
                             {"run_url": inv["run_url"], "owner": owner, "repo": repo_name,
                              "run_id": run_id, "mode": inv["mode"]})
 
-    async with GitHubClient(settings) as gh:
+    async with github_factory() as gh:
         # 2. run summary
         run = await gh.get_run(owner, repo_name, run_id)
-        await repo.append_event(investigation_id, "run_summary", {
+        run_facts = {
             "run_id": run.id,
             "name": run.name,
             "status": run.status,
@@ -99,7 +126,8 @@ async def _ingest(investigation_id: uuid.UUID) -> None:
             "created_at": run.created_at.isoformat(),
             "html_url": run.html_url,
             "commit_title": redact(run.commit_title),
-        })
+        }
+        await repo.append_event(investigation_id, "run_summary", run_facts)
 
         # 3. failed jobs and their first failed step (latest attempt)
         jobs = await gh.list_jobs(owner, repo_name, run_id)
@@ -110,6 +138,7 @@ async def _ingest(investigation_id: uuid.UUID) -> None:
         failed_jobs = [j for j in jobs if j.conclusion in FAILED_CONCLUSIONS]
 
         all_failing: list[str] = []
+        job_facts: list[dict] = []
         for job in failed_jobs:
             step = first_failed_step(job)
             await repo.append_event(investigation_id, "failed_step", {
@@ -130,22 +159,32 @@ async def _ingest(investigation_id: uuid.UUID) -> None:
             failing = [r["test_id"] for r in results if r["outcome"] in ("FAILED", "ERROR")]
             failing = list(dict.fromkeys(redact(t) for t in failing))
             all_failing.extend(t for t in failing if t not in all_failing)
+            lines = [redact(line) for line in excerpt.lines]
+            tests_ran = has_pytest_output(step_lines)
             await repo.append_event(investigation_id, "log_excerpt", {
                 "job_id": job.id,
                 "job_name": job.name,
                 "step_name": step.name if step else None,
                 "scoped_to_step": scoped,
-                "lines": [redact(line) for line in excerpt.lines],
+                "lines": lines,
                 "truncated": excerpt.truncated,
                 "failing_tests": failing,
+                "tests_ran": tests_ran,
+            })
+            job_facts.append({
+                "job_id": job.id, "job_name": job.name, "job_url": job.html_url,
+                "step_name": step.name if step else None, "step_number": step.number if step else None,
+                "tests_ran": tests_ran, "failed_before_tests": None if step is None else not tests_ran,
+                "failing_tests": failing, "excerpt_lines": lines,
             })
 
-    # 5. done (event first, then status: see module docstring)
+    # 5. done
     await repo.append_event(investigation_id, "ingest_done", {
         "failed_jobs": len(failed_jobs),
         "failing_tests": all_failing,
     })
-    await repo.set_status(investigation_id, "completed")
+    return {"owner": owner, "repo": repo_name, "run_id": run_id, "mode": inv["mode"],
+            "run": run_facts, "jobs": job_facts, "failing_tests": all_failing}
 
 
 _KEEP_MESSAGE = object()
@@ -164,10 +203,26 @@ async def _finish_quietly(investigation_id: uuid.UUID, status: str, event_type: 
         log.exception("could not record %s for investigation %s", status, investigation_id)
 
 
-_EXPECTED_ERRORS = (GitHubError, ConfigError, IngestError, ValueError)
+_EXPECTED_ERRORS = (GitHubError, ConfigError, ReadableError, ValueError)
 
 
-def _readable(exc: Exception) -> str:
+def _unwrap(exc: BaseException) -> BaseException:
+    """The error that matters inside an ExceptionGroup (task groups, e.g. the MCP client session, wrap
+    what was raised in their body): the first expected error, else the first leaf."""
+    if not isinstance(exc, BaseExceptionGroup):
+        return exc
+    leaves = []
+    stack = [exc]
+    while stack:
+        current = stack.pop(0)
+        if isinstance(current, BaseExceptionGroup):
+            stack[:0] = list(current.exceptions)
+        else:
+            leaves.append(current)
+    return next((e for e in leaves if isinstance(e, _EXPECTED_ERRORS)), leaves[0] if leaves else exc)
+
+
+def _readable(exc: BaseException) -> str:
     """A short message for the UI. Unknown exceptions show only their type, never their text."""
     if isinstance(exc, _EXPECTED_ERRORS):
         return redact(str(exc))

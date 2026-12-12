@@ -54,6 +54,24 @@ export function ChevronIcon() {
   );
 }
 
+/** A passed rule check. */
+export function CheckIcon() {
+  return (
+    <Icon width="14" height="14">
+      <path d="m3.5 8.5 3 3 6-7" />
+    </Icon>
+  );
+}
+
+/** A rule check that did not pass. */
+export function CrossIcon() {
+  return (
+    <Icon width="14" height="14">
+      <path d="m4.5 4.5 7 7M11.5 4.5l-7 7" />
+    </Icon>
+  );
+}
+
 export function ArrowIcon() {
   return (
     <Icon width="14" height="14">
@@ -90,6 +108,7 @@ const LAMP: Record<Tone, string> = {
   pass: "bg-pass",
   warn: "bg-warn-lamp",
   info: "bg-info-lamp",
+  env: "bg-env-lamp",
 };
 
 const PILL: Record<Tone, string> = {
@@ -97,6 +116,7 @@ const PILL: Record<Tone, string> = {
   pass: "border-pass-rule bg-pass-bg text-pass",
   warn: "border-warn-rule bg-warn-bg text-warn",
   info: "border-info-rule bg-info-bg text-info",
+  env: "border-env-rule bg-env-bg text-env",
 };
 
 /** An 8px status lamp. Decorative: the text next to it always states the status. */

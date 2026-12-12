@@ -1,8 +1,19 @@
 import type { ReactNode } from "react";
 
-import { BreakableId, ExternalLink, StatusLamp, StatusPill } from "@/components/primitives";
+import { ClassificationBadge, RuleCheckList } from "@/components/investigation/timeline";
+import { BreakableId, ChevronIcon, ExternalLink, StatusLamp, StatusPill } from "@/components/primitives";
 import type { InvestigationStatus } from "@/lib/api";
-import { isLive, stepLogUrl, type Findings } from "@/lib/events";
+import {
+  CLASSIFICATION_DISPLAY,
+  actionText,
+  groupRuleChecks,
+  isLive,
+  stepLogUrl,
+  usageLine,
+  type Classification,
+  type FindingCard,
+  type Findings,
+} from "@/lib/events";
 import { STATUS_DISPLAY, plural, type Tone } from "@/lib/status";
 
 /**
@@ -35,7 +46,28 @@ export function FindingsPanel({ status, findings }: { status: InvestigationStatu
         {headline.detail ? <p className="mt-1 pl-[1.125rem] text-sm text-ink-2">{headline.detail}</p> : null}
       </div>
 
-      {findings.failingTests.length > 0 ? (
+      {findings.report || findings.summaryDraft ? (
+        <FindingsSection title="Summary">
+          <p className="whitespace-pre-wrap">{findings.report?.summary || findings.summaryDraft}</p>
+          {findings.report?.budgetLimited ? (
+            <p className="mt-2 text-sm text-warn">
+              Budget limited: {findings.report.budgetReason ?? "the AI budget ran out."}
+            </p>
+          ) : null}
+          {findings.report ? (
+            <p className="mt-2 font-mono text-mono-sm text-ink-2 tabular-nums">
+              {usageLine(findings.report.usage)}
+              {findings.cacheHit ? " (cached result)" : ""}
+            </p>
+          ) : null}
+        </FindingsSection>
+      ) : null}
+
+      {findings.cards.map((card) => (
+        <FindingCardSection key={card.testId} card={card} />
+      ))}
+
+      {findings.cards.length === 0 && findings.failingTests.length > 0 ? (
         <FindingsSection title="Failing tests" count={findings.failingTests.length}>
           <ul className="flex flex-col gap-1.5">
             {findings.failingTests.map((testId) => (
@@ -76,6 +108,129 @@ export function FindingsPanel({ status, findings }: { status: InvestigationStatu
   );
 }
 
+/** One failing test as the evidence rules decided it. */
+function FindingCardSection({ card }: { card: FindingCard }) {
+  const lines = card.lines ? `:${card.lines.start}${card.lines.end !== card.lines.start ? `-${card.lines.end}` : ""}` : "";
+  return (
+    <div className="border-t border-rule px-4 py-4">
+      <p className="font-mono text-mono-sm break-words">
+        <BreakableId value={card.testId} />
+      </p>
+      <p className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+        <ClassificationBadge value={card.classification} />
+        {card.confidence ? <span className="text-ink-2">{card.confidence} confidence</span> : null}
+      </p>
+      {card.explanation ? <p className="mt-2 text-sm">{card.explanation}</p> : null}
+      {card.alternatives.length > 0 ? (
+        <p className="mt-1.5 text-sm text-ink-2">
+          Also considered:{" "}
+          {card.alternatives.map((alt, index) => (
+            <span key={alt.classification}>
+              {index > 0 ? "; " : null}
+              <span className="font-medium text-ink">{label(alt.classification)}</span> —{" "}
+              {alt.whyRejected.replace(/[.\s]+$/, "")}
+            </span>
+          ))}
+          .
+        </p>
+      ) : null}
+      {card.adjustedReason ? (
+        <p className="mt-2 text-sm">
+          {/* the backend writes the whole sentence: "Adjusted by evidence rules because …" */}
+          {card.adjustedReason}
+          {card.proposed ? <span className="text-ink-2"> The AI proposed {label(card.proposed)}.</span> : null}
+        </p>
+      ) : null}
+      {card.commitSha || card.file ? (
+        <dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm">
+          {card.commitSha ? (
+            <>
+              <dt className="legend self-center">Commit</dt>
+              <dd className="font-mono text-mono-sm">
+                {card.commitUrl ? (
+                  <ExternalLink href={card.commitUrl}>{card.commitSha.slice(0, 7)}</ExternalLink>
+                ) : (
+                  card.commitSha.slice(0, 7)
+                )}
+              </dd>
+            </>
+          ) : null}
+          {card.file ? (
+            <>
+              <dt className="legend self-center">File</dt>
+              <dd className="min-w-0 font-mono text-mono-sm break-words">
+                {card.fileUrl ? (
+                  <ExternalLink href={card.fileUrl}>
+                    <span>
+                      <BreakableId value={card.file} />
+                      {lines}
+                    </span>
+                  </ExternalLink>
+                ) : (
+                  <>
+                    <BreakableId value={card.file} />
+                    {lines}
+                  </>
+                )}
+              </dd>
+            </>
+          ) : null}
+        </dl>
+      ) : null}
+      {card.ruleChecks.length > 0 ? <CardRuleChecks card={card} /> : null}
+      {card.action ? (
+        <p className="mt-3 text-sm">
+          <span className="legend mr-2">Action</span>
+          {actionText(card.action)}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/** The checks behind the final class, shown; every other class's checks behind "Why not the others?". */
+function CardRuleChecks({ card }: { card: FindingCard }) {
+  const { family, primary, others } = groupRuleChecks(card);
+  const decidedBy = family === null ? null : card.classification === "insufficient_evidence" ? "the AI's proposal" : null;
+  return (
+    <div className="mt-3">
+      <h4 className="legend">
+        {family === null ? "Rule checks" : `${familyLabel(family)} rules`}
+        {decidedBy ? <span className="font-normal normal-case"> ({decidedBy})</span> : null}
+      </h4>
+      <div className="mt-1.5">
+        <RuleCheckList checks={primary} />
+      </div>
+      {others.length > 0 ? (
+        <details className="group mt-2 rounded-sm border border-rule">
+          <summary className="flex items-center gap-2 px-3 py-1.5 text-sm text-ink-2 select-none hover:text-ink [&::-webkit-details-marker]:hidden">
+            <ChevronIcon />
+            Why not the others?
+          </summary>
+          <div className="flex flex-col gap-3 border-t border-rule px-3 py-2.5">
+            {others.map((group) => (
+              <div key={group.family}>
+                <h5 className="legend">{familyLabel(group.family)} rules</h5>
+                <div className="mt-1">
+                  <RuleCheckList checks={group.checks} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </details>
+      ) : null}
+    </div>
+  );
+}
+
+function familyLabel(family: string): string {
+  return family.charAt(0).toUpperCase() + family.slice(1).replaceAll("_", " ");
+}
+
+function label(value: Classification): string {
+  return CLASSIFICATION_DISPLAY[value].label.toLowerCase();
+}
+
 export function FindingsSection({ title, count, children }: { title: string; count?: number; children: ReactNode }) {
   return (
     <div className="border-t border-rule px-4 py-4">
@@ -103,6 +258,20 @@ function headlineFor(status: InvestigationStatus, findings: Findings): Headline 
 
   if (findings.errorMessage) {
     return { title: "The investigation failed", detail: findings.errorMessage, tone: "fail", live: false };
+  }
+  if (findings.cards.length > 0) {
+    const counts = new Map<Classification, number>();
+    for (const card of findings.cards) counts.set(card.classification, (counts.get(card.classification) ?? 0) + 1);
+    const order: Classification[] = ["regression", "flaky", "suspected_flaky", "environment", "insufficient_evidence"];
+    const present = order.filter((c) => counts.has(c));
+    const title = present.map((c) => `${counts.get(c)} ${label(c)}`).join(" · ");
+    const top = present[0];
+    return {
+      title,
+      detail: findings.report ? null : "Checking the evidence…",
+      tone: CLASSIFICATION_DISPLAY[top].tone,
+      live: !findings.report,
+    };
   }
   if (findings.failingTests.length > 0) {
     return {

@@ -13,6 +13,11 @@ Outcome of the test in one attempt, from its jobs:
 - cancelled/skipped jobs -> "not_run".
 Once some job's log has shown the test, only jobs with those names (job names
 carry the matrix values) count for "passed": a green lint job says nothing about it.
+
+For every commit where the test failed (its per-commit observation), the Python
+files changed since the previous attempt where it passed are listed
+(changes_before_failures). The evidence gate calls a failure "explained" when one
+of them is the test file or a file the test imports.
 """
 
 import asyncio
@@ -32,6 +37,8 @@ from app.pipeline.ingest import FAILED_CONCLUSIONS, first_failed_step
 CONCURRENCY = 4
 MAX_FAILURE_LINES = 15
 COMPARE_FILE_CAP = 300  # GitHub's compare lists at most 300 files
+MAX_FAILURES_COMPARED = 10  # one compare per failed commit, newest first
+MAX_CHANGED_PY_FILES = 25   # per failure
 _NOT_RUN_CONCLUSIONS = {"cancelled", "skipped"}
 _PASSED_OUTCOMES = {"PASSED", "XPASS", "XFAIL"}  # xfail: the test ran and behaved as expected
 
@@ -128,13 +135,19 @@ def decide(attempt: Attempt, known_jobs: set[str]) -> None:
         attempt.outcome, attempt.deciding_jobs = "unknown", []
 
 
-def per_commit_failure_rate(attempts: list[Attempt]) -> dict:
+def first_per_sha(attempts: list[Attempt]) -> dict[str, Attempt]:
     """One observation per sha: the first attempt of the earliest run on that sha."""
     first: dict[str, Attempt] = {}
     for a in attempts:
         current = first.get(a.sha)
         if current is None or (a.run.created_at, a.number) < (current.run.created_at, current.number):
             first[a.sha] = a
+    return first
+
+
+def per_commit_failure_rate(attempts: list[Attempt]) -> dict:
+    """One observation per sha: the first attempt of the earliest run on that sha."""
+    first = first_per_sha(attempts)
     passed = [a for a in first.values() if a.outcome == "passed"]
     failed = [a for a in first.values() if a.outcome == "failed"]
     counted = len(passed) + len(failed)
@@ -170,6 +183,50 @@ def same_sha_pass_and_fail(attempts: list[Attempt]) -> list[dict]:
             "same_job_names": common,
         })
     return out
+
+
+async def changes_before_failures(gh, args: TestHistoryInput, attempts: list[Attempt]) -> list[dict]:
+    """For each commit where the test failed (newest first): the Python files changed between the
+    previous attempt where this test passed and the failing commit.
+
+    ``changed_py_files`` is None when it could not be compared (no earlier pass in the window, the
+    compare limit, a GitHub error). ``complete`` is False when the list is capped (ours or GitHub's).
+    """
+    ordered = sorted(attempts, key=lambda a: (a.run.created_at, a.run.id, a.number))  # oldest first
+    position = {id(a): i for i, a in enumerate(ordered)}
+    failed = sorted((a for a in first_per_sha(attempts).values() if a.outcome == "failed"),
+                    key=lambda a: (a.run.created_at, a.run.id, a.number), reverse=True)
+    gate = asyncio.Semaphore(CONCURRENCY)
+
+    async def one(index: int, a: Attempt) -> dict:
+        prev = next((p for p in reversed(ordered[:position[id(a)]]) if p.outcome == "passed"), None)
+        entry: dict[str, Any] = {
+            "sha": a.sha, "run_id": a.run.id, "attempt": a.number,
+            "previous_pass": None if prev is None else {"run_id": prev.run.id, "attempt": prev.number,
+                                                        "sha": prev.sha},
+            "changed_py_files": None, "changed_py_files_total": None, "complete": False,
+        }
+        if prev is None:
+            entry["note"] = "no earlier attempt in the window where this test passed"
+            return entry
+        if index >= MAX_FAILURES_COMPARED:
+            entry["note"] = f"not compared: only the {MAX_FAILURES_COMPARED} most recent failures are"
+            return entry
+        if prev.sha == a.sha:
+            entry.update(changed_py_files=[], changed_py_files_total=0, complete=True)
+            return entry
+        try:
+            async with gate:
+                cmp = await gh.compare_commits(args.owner, args.repo, prev.sha, a.sha)
+        except GitHubError as exc:
+            entry["note"] = f"compare failed: {exc}"
+            return entry
+        py = sorted({f.filename for f in cmp.files if f.filename.endswith(".py")})
+        entry.update(changed_py_files=py[:MAX_CHANGED_PY_FILES], changed_py_files_total=len(py),
+                     complete=len(py) <= MAX_CHANGED_PY_FILES and len(cmp.files) < COMPARE_FILE_CAP)
+        return entry
+
+    return list(await asyncio.gather(*(one(i, a) for i, a in enumerate(failed))))
 
 
 async def file_change_in_window(gh, args: TestHistoryInput, base_sha: str, head_sha: str) -> dict:
@@ -229,6 +286,7 @@ async def get_test_history(gh, args: TestHistoryInput, cache: LogCache) -> dict:
         "per_commit": per_commit_failure_rate(attempts),
         "same_sha_pass_and_fail": same_sha_pass_and_fail(attempts),
         "test_file_change_in_window": await file_change_in_window(gh, args, runs[-1].head_sha, run.head_sha),
+        "changes_before_failures": await changes_before_failures(gh, args, attempts),
         # Newest first; if the output limit bites, the oldest attempts are dropped from this list only.
         "attempts": [
             {"run_id": a.run.id, "attempt": a.number, "sha": a.sha, "created_at": a.run.created_at.isoformat(),

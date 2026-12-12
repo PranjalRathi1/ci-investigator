@@ -26,3 +26,43 @@ CREATE TABLE IF NOT EXISTS events (
     created_at        timestamptz NOT NULL DEFAULT now(),
     UNIQUE (investigation_id, seq)
 );
+
+-- Step 5: agent, budget and caches ------------------------------------------------------
+
+-- Level-1 cache key (see app/agent/cache.py), a hash of the client IP for per-IP limits,
+-- and, for an instant replay, the investigation whose events were copied.
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS cache_key      text;
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS client_ip_hash text;
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS cached_from    uuid;
+CREATE INDEX IF NOT EXISTS investigations_cache_key_idx ON investigations (cache_key) WHERE cache_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS investigations_ip_idx ON investigations (client_ip_hash, created_at);
+
+-- Real token usage of every LLM call, from the response metadata.
+CREATE TABLE IF NOT EXISTS llm_usage (
+    id                   bigserial   PRIMARY KEY,
+    investigation_id     uuid        NOT NULL REFERENCES investigations (id) ON DELETE CASCADE,
+    node                 text        NOT NULL,
+    model                text        NOT NULL,
+    input_tokens         integer     NOT NULL DEFAULT 0,
+    cached_input_tokens  integer     NOT NULL DEFAULT 0,
+    output_tokens        integer     NOT NULL DEFAULT 0,
+    created_at           timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS llm_usage_created_idx ON llm_usage (created_at);
+CREATE INDEX IF NOT EXISTS llm_usage_investigation_idx ON llm_usage (investigation_id);
+
+-- Level 1: a completed, not budget-limited report per cache key (replayed for 24 h).
+CREATE TABLE IF NOT EXISTS investigation_cache (
+    cache_key         text        PRIMARY KEY,
+    investigation_id  uuid        NOT NULL REFERENCES investigations (id) ON DELETE CASCADE,
+    created_at        timestamptz NOT NULL DEFAULT now()
+);
+
+-- Level 2: tool results (the MCP tools' JSON text). expires_at NULL = never expires.
+CREATE TABLE IF NOT EXISTS tool_cache (
+    cache_key   text        PRIMARY KEY,
+    tool        text        NOT NULL,
+    result      text        NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    expires_at  timestamptz
+);

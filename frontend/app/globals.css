@@ -38,6 +38,11 @@
   --c-info-bg: oklch(0.955 0.005 250);
   --c-info-rule: oklch(0.8 0.008 250);
   --c-info-lamp: oklch(0.62 0.012 250);
+  /* grey-blue: an environment (setup/install) failure, not the code */
+  --c-env: oklch(0.45 0.06 235);
+  --c-env-bg: oklch(0.96 0.016 235);
+  --c-env-rule: oklch(0.82 0.04 235);
+  --c-env-lamp: oklch(0.62 0.07 235);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -69,6 +74,10 @@
     --c-info-bg: oklch(0.24 0.008 250);
     --c-info-rule: oklch(0.4 0.01 250);
     --c-info-lamp: oklch(0.66 0.01 250);
+    --c-env: oklch(0.8 0.06 235);
+    --c-env-bg: oklch(0.25 0.025 235);
+    --c-env-rule: oklch(0.43 0.05 235);
+    --c-env-lamp: oklch(0.7 0.07 235);
   }
 }
 
@@ -100,6 +109,10 @@
   --color-info-bg: var(--c-info-bg);
   --color-info-rule: var(--c-info-rule);
   --color-info-lamp: var(--c-info-lamp);
+  --color-env: var(--c-env);
+  --color-env-bg: var(--c-env-bg);
+  --color-env-rule: var(--c-env-rule);
+  --color-env-lamp: var(--c-env-lamp);
 
   --font-sans: var(--font-archivo), ui-sans-serif, system-ui, sans-serif;
   --font-mono: var(--font-jetbrains-mono), ui-monospace, "SFMono-Regular", Consolas, monospace;

@@ -394,6 +394,23 @@ def test_history_summaries_per_commit_same_sha_and_test_file_change():
     assert any("TimeoutError: smtp" in entry["line"] for entry in lines)
 
 
+def test_history_lists_the_python_files_changed_before_each_failure():
+    fake = history_fixture()
+    fake.add_compare("shaC", "shaD", [("shaD", "msg")],
+                     [{"filename": f, "status": "modified", "additions": 1, "deletions": 1, "patch": "@@"}
+                      for f in ("shop/notifications.py", "README.md", "shop/cart.py")])
+    result, _, _ = call(fake, "get_test_history", run_id=30, test_id=FAILING)
+    newest, older = result["data"]["changes_before_failures"]  # one per failed commit, newest first
+    # shaD failed in run 30; the test last passed before it in run 20 attempt 2 (shaC)
+    assert newest == {"sha": "shaD", "run_id": 30, "attempt": 1,
+                      "previous_pass": {"run_id": 20, "attempt": 2, "sha": "shaC"},
+                      "changed_py_files": ["shop/cart.py", "shop/notifications.py"], "changed_py_files_total": 2,
+                      "complete": True}
+    # shaC failed on run 20 attempt 1; it last passed in run 10 (shaA), but that compare is missing
+    assert (older["sha"], older["previous_pass"]["sha"], older["changed_py_files"]) == ("shaC", "shaA", None)
+    assert older["note"].startswith("compare failed")
+
+
 def test_history_same_sha_is_not_comparable_across_different_jobs():
     fake = FakeGitHub()
     fake.add_run(make_run(20, "shaC", "success", 10, run_attempt=2), [make_job(221, "success", name="test (3.12)")])

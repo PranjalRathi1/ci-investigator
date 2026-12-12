@@ -64,7 +64,8 @@ TOOLS: dict[str, ToolSpec] = {spec.name: spec for spec in [
     ToolSpec("get_test_history", TestHistoryInput, get_test_history,
              "Outcome of one test in the last N completed runs of the same workflow and branch, "
              "every attempt included, with per-commit failure rate, commits where it both passed "
-             "and failed, and whether the test file changed in that window."),
+             "and failed, whether the test file changed in that window, and for each commit where it "
+             "failed the Python files changed since it last passed."),
 ]}
 
 

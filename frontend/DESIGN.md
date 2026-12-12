@@ -45,6 +45,7 @@ Strategy: **restrained.** Neutral base plus one accent. Light and dark follow th
 | `pass`, `pass-bg`, `pass-rule` | Green: verified/passed only |
 | `warn`, `warn-bg`, `warn-rule` | Amber: needs attention or approval only |
 | `info`, `info-bg`, `info-rule` | Grey: neutral status (queued, stopped, notices) |
+| `env`, `env-bg`, `env-rule`, `env-lamp` | Grey-blue: an **environment** classification only (the setup failed, not the code) |
 
 Status colours carry meaning only. If something is not a failure, it is not red.
 
@@ -63,6 +64,9 @@ Status colours carry meaning only. If something is not a failure, it is not red.
 - **Buttons.** Primary: filled `accent`, `on-accent` text. Secondary: transparent with a `rule-strong` border and `ink` text. Each has hover, active, focus-visible, disabled and busy states. Stop is a secondary button with a drawn square stop glyph; it is not red, because stopping is not a failure.
 - **Timeline row.** A fixed grid: a head line with seq number (`#01`, mono, `ink-3`), type legend and time (tabular, right), then the content below it, spanning from the legend column to the right edge so logs get the full width. Every cell aligns to the top of the row. Rows are separated by hairlines. A state change restyles a row; it never reflows the grid. Unknown event types render a generic row with the type and pretty-printed JSON.
 - **Readout window.** `sunken` background, 1px `rule`, mono text, a line-number gutter that can't be selected. Long excerpts (over 30 lines) start collapsed (native `<details>`).
+- **Classification badge.** Lamp + label in a 24px status rule: regression `fail`, flaky / suspected flaky `warn`, environment `env`, insufficient evidence `info`.
+- **Finding card.** One Findings section per failing test: mono test id, badge + confidence, explanation, "Adjusted by evidence rules because …" when the rules changed the AI's proposal, commit and file:lines links as legend + readout, the rule checks as a drawn check / cross list: the mark goes with the rule's condition (met `pass`, not met `ink-3`: an unmet check is not a failure), then the observed fact in `ink-2`, and the recommended action as text.
+- **Usage line.** Mono, tabular: "N AI calls · N tool calls · ~X tokens · ~$Y" under the summary.
 - **Chips.** Mono test ids in a 1px rule; failing ones use the `fail` colours. Long ids wrap only after `/`, `::` or `_` (`<wbr>` via `BreakableId`), never mid-word, and copy back unchanged.
 - **Labels vs controls.** Only controls get an outlined border. A read-only fact such as the mode ("Actions enabled" / "Read-only") is a flat `sunken` label at the same 32px height as the pill and the Stop button.
 - **Notices.** Inline, never modal: a lamp, one sentence that names the problem, and the recovery action.
