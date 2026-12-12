@@ -4,8 +4,10 @@ Key = owner/repo + run_id + run_attempt + the newest completed run id of the sam
 (a new run changes the test history, so it invalidates the key) + OPENAI_MODEL + AGENT_VERSION.
 Computing it costs two cheap GitHub calls and no LLM call.
 
-A completed report younger than 24 h is replayed: the new investigation gets a "cache_hit" event and
-copies of the cached events, instantly. Failed, stopped and budget-limited results are never stored.
+A gated diagnosis younger than 24 h is replayed: the new investigation gets a "cache_hit" event and copies
+of the cached DIAGNOSIS events (up to its "diagnosis_report"), instantly. Actions, approvals and verification
+are never replayed: the action stage then runs fresh from the stored snapshot. Failed, stopped and
+budget-limited diagnoses are never stored.
 """
 
 import hashlib
@@ -50,8 +52,11 @@ async def compute_cache_key(github_factory: Callable[[], AbstractAsyncContextMan
     return digest, parts
 
 
+DIAGNOSIS_END = "diagnosis_report"
+
+
 def _replayed(event_type: str, payload: dict, source_id: uuid.UUID) -> dict:
-    if event_type != "report":
+    if event_type not in ("report", DIAGNOSIS_END):
         return payload
     usage = dict(payload.get("usage") or {})
     zero = {k: 0 for k in ("llm_calls", "tool_calls", "verifier_tool_calls", "input_tokens",
@@ -62,11 +67,11 @@ def _replayed(event_type: str, payload: dict, source_id: uuid.UUID) -> dict:
 
 
 async def replay(target_id: uuid.UUID, source_id: uuid.UUID, cached_at: datetime) -> int:
-    """Give ``target_id`` a cache_hit event plus the source's events, then mark it completed.
-    Returns the number of events written."""
+    """Give ``target_id`` a cache_hit event plus the source's diagnosis events (up to and including its
+    diagnosis_report; nothing of its action stage). Returns the number of events written."""
     events = await repo.list_events(source_id)
+    end = next((i for i, e in enumerate(events) if e["type"] == DIAGNOSIS_END), len(events) - 1)
     copied = [("cache_hit", {"cached_from_investigation_id": str(source_id), "cached_at": cached_at.isoformat()})]
-    copied += [(e["type"], _replayed(e["type"], e["payload"], source_id)) for e in events]
+    copied += [(e["type"], _replayed(e["type"], e["payload"], source_id)) for e in events[:end + 1]]
     await repo.replay_events(source_id, target_id, copied)
-    await repo.set_status(target_id, "completed")
     return len(copied)

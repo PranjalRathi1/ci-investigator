@@ -35,11 +35,14 @@ flaky or suspected_flaky, whatever the LLM proposed. If the LLM named no such fi
 """
 
 import ast
+import asyncio
 import json
 import posixpath
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import quote
 
 from app.agent.schemas import Finding, LineRange, RuleCheck, TestDiagnosis
@@ -59,6 +62,7 @@ MAX_IMPORT_DEPTH = 3    # test file → depth 1 → depth 2 → depth 3 (depth-3
 MAX_IMPORT_FILES = 12   # file reads per test for its import graph (cycle-safe: each file is read once)
 MAX_COMPARED_CHANGES = 12  # (file, before, after) comparisons per test; beyond that a change counts as functional
 MAX_COMPARED_LINES = 600   # a longer file is not compared (its change counts as functional)
+MAX_CONCURRENT_FETCHES = 4  # verifier fetches in flight at once (independent ones run concurrently)
 
 # Install/setup failures: specific enough not to match ordinary test output.
 INSTALL_PATTERNS = [
@@ -317,6 +321,7 @@ class SubjectFacts:
     imports: ImportGraph | None = None  # None: the test file could not be read
     changes: dict[tuple[str, str, str], Change] = field(default_factory=dict)  # (path, base sha, head sha)
     fetched_by_verifier: list[str] = field(default_factory=list)
+    verifier_calls: list[tuple[str, dict]] = field(default_factory=list)  # (tool, args), in sequential order
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -731,14 +736,54 @@ Fetch = Callable[[str, dict], Awaitable[dict | None]]
 _MISSING = object()
 
 
-class EvidenceSource:
-    """Tool data for the gate: a result the agent already fetched, else a verifier fetch (cached)."""
+class _Cursor:
+    """A position in the order a SEQUENTIAL run would make its requests: each step of one line of work takes
+    the next number; work started by gather_ordered() nests under the step that started it."""
 
-    def __init__(self, owner: str, repo: str, known: list[dict], fetch: Fetch):
+    def __init__(self, path: tuple = ()):
+        self.path, self.step = path, 0
+
+    def take(self) -> tuple:
+        self.step += 1
+        return self.path + (self.step,)
+
+
+_CURSOR: ContextVar[_Cursor | None] = ContextVar("evidence_cursor", default=None)
+
+
+def _cursor() -> _Cursor:
+    cursor = _CURSOR.get()
+    if cursor is None:
+        cursor = _Cursor()
+        _CURSOR.set(cursor)
+    return cursor
+
+
+async def gather_ordered(coros: list[Coroutine[Any, Any, Any]]) -> list:
+    """Run independent fact lookups concurrently. Their requests still sort as if they ran one after another
+    (the first coroutine's requests before the second's), so events and attributions don't depend on timing."""
+    base = _cursor().take()
+
+    async def one(index: int, coro: Coroutine) -> Any:
+        _CURSOR.set(_Cursor(base + (index,)))  # this task's own copy of the context
+        return await coro
+
+    return list(await asyncio.gather(*(one(i, c) for i, c in enumerate(coros))))
+
+
+class EvidenceSource:
+    """Tool data for the gate: a result the agent already fetched, else a verifier fetch (cached). At most
+    MAX_CONCURRENT_FETCHES fetches run at once; the same call requested twice (even concurrently) runs once."""
+
+    def __init__(self, owner: str, repo: str, known: list[dict], fetch: Fetch,
+                 max_concurrent: int = MAX_CONCURRENT_FETCHES):
         self.owner, self.repo = owner, repo
         self.known = known
         self.fetch = fetch
-        self._fetched: dict[str, dict | None] = {}  # this source's own fetches: a repeated read is free
+        self._fetched: dict[str, asyncio.Future] = {}  # this source's own fetches: a repeated read is free
+        self._limit = asyncio.Semaphore(max_concurrent)
+        # (position, key, tool, args) of every request that needed a fetch, in the order they were made
+        self.requests: list[tuple[tuple, str, str, dict]] = []
 
     def _find(self, tool: str, match: dict) -> object:
         """The payload of a matching earlier result; None if that call found nothing (not_found, a
@@ -758,18 +803,36 @@ class EvidenceSource:
                 return None
         return _MISSING
 
-    async def get(self, tool: str, match: dict, extra: dict | None = None,
-                  facts: SubjectFacts | None = None) -> dict | None:
+    async def _run(self, tool: str, args: dict) -> dict | None:
+        async with self._limit:
+            return await self.fetch(tool, args)
+
+    async def get(self, tool: str, match: dict, extra: dict | None = None) -> dict | None:
         payload = self._find(tool, match)
-        if payload is _MISSING:
-            args = {k: v for k, v in {**match, **(extra or {})}.items() if v is not None}
-            key = json.dumps([tool, args], sort_keys=True)
-            if key in self._fetched:
-                return self._fetched[key]
-            payload = self._fetched[key] = await self.fetch(tool, {"owner": self.owner, "repo": self.repo, **args})
-            if facts is not None:
+        if payload is not _MISSING:
+            return payload
+        args = {"owner": self.owner, "repo": self.repo,
+                **{k: v for k, v in {**match, **(extra or {})}.items() if v is not None}}
+        key = json.dumps([tool, args], sort_keys=True)
+        self.requests.append((_cursor().take(), key, tool, args))
+        if key not in self._fetched:
+            self._fetched[key] = asyncio.ensure_future(self._run(tool, args))
+        return await self._fetched[key]
+
+    def attribute(self, facts: SubjectFacts, since: int) -> None:
+        """Record in ``facts`` the fetches its requests (``self.requests[since:]``) caused, in the order a
+        sequential run would have made them: a call that an earlier request already made is not a new fetch."""
+        done = {key for _, key, _, _ in self.requests[:since]}
+        for _, key, tool, args in sorted(self.requests[since:], key=lambda r: r[0]):
+            if key not in done:
+                done.add(key)
                 facts.fetched_by_verifier.append(tool)
-        return payload
+                facts.verifier_calls.append((tool, args))
+
+
+def fetch_key(tool: str, args: dict) -> str:
+    """How the gate names one verifier fetch (the same key EvidenceSource uses)."""
+    return json.dumps([tool, args], sort_keys=True)
 
 
 def known_repo_paths(facts: SubjectFacts) -> set[str]:
@@ -786,7 +849,7 @@ def known_repo_paths(facts: SubjectFacts) -> set[str]:
     return paths
 
 
-async def read_whole_file(source: EvidenceSource, facts: SubjectFacts, path: str, ref: str) -> tuple[str | None, str]:
+async def read_whole_file(source: EvidenceSource, path: str, ref: str) -> tuple[str | None, str]:
     """(the file's text, "") or (None, why it can't be compared). Read through get_file_snippet, page by
     page (the first page is the same call the import graph makes); a cut or redacted line means the
     text is not exact, so the file is not compared."""
@@ -794,7 +857,7 @@ async def read_whole_file(source: EvidenceSource, facts: SubjectFacts, path: str
     start = None
     while True:
         snippet = await source.get("get_file_snippet", {"path": path, "ref": ref, "symbol": None,
-                                                        "start_line": start, "end_line": None}, facts=facts)
+                                                        "start_line": start, "end_line": None})
         if snippet is None:
             return None, f"could not be read at {ref[:7]}"
         data = snippet.get("data") or {}
@@ -810,12 +873,12 @@ async def read_whole_file(source: EvidenceSource, facts: SubjectFacts, path: str
         start = end + 1
 
 
-async def compare_versions(source: EvidenceSource, facts: SubjectFacts, path: str, base: str, head: str,
+async def compare_versions(source: EvidenceSource, path: str, base: str, head: str,
                            status: str = "modified") -> Change:
     if status not in ("modified", "changed"):
         return Change(True, f"{status}: treated as functional")
-    before, why = await read_whole_file(source, facts, path, base)
-    after, why_after = await read_whole_file(source, facts, path, head) if before is not None else (None, "")
+    (before, why), (after, why_after) = await gather_ordered([read_whole_file(source, path, base),
+                                                              read_whole_file(source, path, head)])
     if before is None or after is None:
         return Change(True, f"{why or why_after}: treated as functional")
     return classify_change(before, after)
@@ -848,12 +911,21 @@ def changes_to_compare(facts: SubjectFacts, proposal: TestDiagnosis | None) -> l
 
 async def gather_facts(subject: dict, job: dict | None, run: dict, proposal: TestDiagnosis | None,
                        source: EvidenceSource, run_id: int) -> SubjectFacts:
-    """The same facts whatever the AI proposed: every flaky outcome needs the regression facts too."""
+    """The same facts whatever the AI proposed: every flaky outcome needs the regression facts too.
+    Independent fetches run concurrently; ``facts.verifier_calls`` lists the fetches in sequential order."""
+    since = len(source.requests)
+    facts = await _gather_facts(subject, job, run, proposal, source, run_id)
+    source.attribute(facts, since)
+    return facts
+
+
+async def _gather_facts(subject: dict, job: dict | None, run: dict, proposal: TestDiagnosis | None,
+                        source: EvidenceSource, run_id: int) -> SubjectFacts:
     facts = SubjectFacts(subject=subject)
     if job is not None:  # the ingest already read the failed step: no need to ask get_failed_run_summary
         facts.failed_before_tests, facts.tests_ran = job.get("failed_before_tests"), bool(job.get("tests_ran"))
     else:
-        summary = await source.get("get_failed_run_summary", {"run_id": run_id}, facts=facts)
+        summary = await source.get("get_failed_run_summary", {"run_id": run_id})
         summary_job = next((j for j in ((summary or {}).get("data") or {}).get("failed_jobs") or []
                             if j.get("job_id") == subject.get("job_id")), None)
         if summary_job is not None:
@@ -864,20 +936,25 @@ async def gather_facts(subject: dict, job: dict | None, run: dict, proposal: Tes
         return facts
 
     test_id = subject["id"]
-    history = await source.get("get_test_history", {"run_id": run_id, "test_id": test_id}, facts=facts)
+    history, compare, excerpt = await gather_ordered([
+        source.get("get_test_history", {"run_id": run_id, "test_id": test_id}),
+        source.get("compare_commits", {"run_id": run_id}),
+        source.get("get_log_excerpt", {"job_id": subject["job_id"], "test_id": test_id}),
+    ])
     facts.history = (history or {}).get("data")
-    compare = await source.get("compare_commits", {"run_id": run_id}, facts=facts)
     facts.compare = (compare or {}).get("data")
-    excerpt = await source.get("get_log_excerpt", {"job_id": subject["job_id"], "test_id": test_id}, facts=facts)
     facts.traceback_text = ((excerpt or {}).get("untrusted_content") or {}).get("log_excerpt")
 
     async def read(path: str) -> str | None:
         # the top of the file (where imports are), not a symbol or a line range the agent asked for
         snippet = await source.get("get_file_snippet", {"path": path, "ref": run["head_sha"], "symbol": None,
-                                                        "start_line": None, "end_line": None}, facts=facts)
+                                                        "start_line": None, "end_line": None})
         return ((snippet or {}).get("untrusted_content") or {}).get("code")
 
     facts.imports = await build_import_graph(facts.test_file, read, known_repo_paths(facts))
-    for path, base, head, status in changes_to_compare(facts, proposal):
-        facts.changes[(path, base, head)] = await compare_versions(source, facts, path, base, head, status)
+    wanted = changes_to_compare(facts, proposal)
+    compared = await gather_ordered([compare_versions(source, path, base, head, status)
+                                     for path, base, head, status in wanted])
+    for (path, base, head, _status), change in zip(wanted, compared):
+        facts.changes[(path, base, head)] = change
     return facts

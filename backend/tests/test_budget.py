@@ -64,9 +64,9 @@ def test_precall_check_stops_before_the_budget_is_exceeded(store):
 def test_agent_loop_ends_early_to_keep_room_for_the_diagnosis(store):
     limit = 14000
     h = Harness(run18_github(), FakeScript(endless_steps(), run18_diagnosis()),
-                BudgetLimits(max_tokens_per_investigation=limit))
+                BudgetLimits(max_tokens_per_investigation=limit, fix_stage_reserve_tokens=0))
     inv_id = investigate(store, h)
-    roles = h.script.roles()
+    roles = [r for r in h.script.roles() if r != "fix"]  # the fix stage may use what is left
     assert roles[-2:] == ["diagnose", "summary"] and roles.count("agent") >= 2
     spent = sum(u["input_tokens"] + u["output_tokens"] for u in store.usage)
     assert spent <= limit
@@ -79,8 +79,21 @@ def test_llm_call_limit_includes_diagnosis_and_summary(store):
     h = Harness(run18_github(), FakeScript(endless_steps(), run18_diagnosis()),
                 BudgetLimits(max_llm_calls_per_investigation=4))
     inv_id = investigate(store, h)
-    assert h.script.roles() == ["agent", "agent", "diagnose", "summary"]
-    assert report(store, inv_id)["usage"]["llm_calls"] == 4
+    # the diagnosis stays within 4 calls; the fix stage (a suggested patch here: invalid twice) comes on top
+    assert h.script.roles() == ["agent", "agent", "diagnose", "summary", "fix", "fix"]
+    assert report(store, inv_id)["usage"]["llm_calls"] == 6
+
+
+def test_the_diagnosis_keeps_the_fix_stage_reserve(store):
+    """60k per investigation, 20k of it kept for the fix stage: the diagnosis calls stop at 40k."""
+    h = Harness(run18_github(), FakeScript(endless_steps(), run18_diagnosis()),
+                BudgetLimits(max_llm_calls_per_investigation=40))
+    inv_id = investigate(store, h)
+    diagnosis_tokens = sum(u["input_tokens"] + u["output_tokens"] for u in store.usage if u["node"] != "fix")
+    assert diagnosis_tokens <= 60_000 - 20_000
+    assert any("keep room for the diagnosis" in n for n in report(store, inv_id)["notes"])
+    total = sum(u["input_tokens"] + u["output_tokens"] for u in store.usage)
+    assert total <= 60_000
 
 
 def test_tool_call_limit_refuses_further_calls_and_moves_on(store):
@@ -93,7 +106,7 @@ def test_tool_call_limit_refuses_further_calls_and_moves_on(store):
     agent_results = [r for r in results if r.get("by") != "verifier"]
     assert [r["ok"] for r in agent_results] == [True, True, False]
     assert "limit of 2 tool calls" in agent_results[2]["summary"]
-    assert h.script.roles() == ["agent", "diagnose", "summary"]  # straight to the diagnosis
+    assert h.script.roles()[:3] == ["agent", "diagnose", "summary"]  # straight to the diagnosis
     assert report(store, inv_id)["usage"]["tool_calls"] == 2
 
 
@@ -160,7 +173,7 @@ def test_other_clients_and_cached_replays_do_not_count(main, store, api):
 
 def test_concurrency_limit_returns_busy(main, store, api):
     async def scenario():
-        main._tasks.update({i: asyncio.create_task(asyncio.sleep(60)) for i in range(2)})
+        main._tasks.update({i: asyncio.create_task(asyncio.sleep(60), name=f"investigation-{i}") for i in range(2)})
         try:
             return await post(main)
         finally:

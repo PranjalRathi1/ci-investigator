@@ -66,3 +66,28 @@ CREATE TABLE IF NOT EXISTS tool_cache (
     created_at  timestamptz NOT NULL DEFAULT now(),
     expires_at  timestamptz
 );
+
+-- Step 8: actions (fix PR / re-run) ---------------------------------------------------------
+
+-- One row per proposed action. action_id is a hash of its exact payload (kind + diff, or kind + run id +
+-- attempt), so approving checks that the payload is still the one shown. pending -> approved | rejected,
+-- approved -> executed | failed. decided_at + approver_ip_hash count approvals for the action caps.
+CREATE TABLE IF NOT EXISTS actions (
+    investigation_id  uuid        NOT NULL REFERENCES investigations (id) ON DELETE CASCADE,
+    action_id         text        NOT NULL,
+    kind              text        NOT NULL CHECK (kind IN ('fix_pr', 'rerun_failed_jobs')),
+    payload           jsonb       NOT NULL,
+    status            text        NOT NULL DEFAULT 'pending' CHECK (status IN (
+                          'pending', 'approved', 'rejected', 'executed', 'failed')),
+    approver_ip_hash  text,
+    decided_at        timestamptz,
+    result            jsonb,
+    created_at        timestamptz NOT NULL DEFAULT now(),
+    updated_at        timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (investigation_id, action_id)
+);
+CREATE INDEX IF NOT EXISTS actions_decided_idx ON actions (decided_at) WHERE decided_at IS NOT NULL;
+
+-- The gated diagnosis (facts, subjects, findings, summary) of a cached investigation: a cache hit replays the
+-- diagnosis events and starts the action stage fresh from this snapshot.
+ALTER TABLE investigation_cache ADD COLUMN IF NOT EXISTS diagnosis jsonb;

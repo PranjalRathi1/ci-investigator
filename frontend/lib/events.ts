@@ -6,8 +6,17 @@
 
 import type { InvestigationStatus } from "@/lib/api";
 
-/** Event types after which the stream is closed. Extend this one set when new end states appear. */
+/** Event types that end an investigation (until a "resumed" event continues an interrupted one). */
 export const TERMINAL_EVENT_TYPES: ReadonlySet<string> = new Set(["report", "error", "stopped", "interrupted"]);
+
+/** True when the latest ending event is not followed by a "resumed" one. */
+export function hasEnded(events: InvestigationEvent[]): boolean {
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (TERMINAL_EVENT_TYPES.has(events[i].type)) return true;
+    if (events[i].type === "resumed") return false;
+  }
+  return false;
+}
 
 export interface InvestigationEvent {
   seq: number;
@@ -81,6 +90,11 @@ export function strList(value: unknown): string[] {
 /** Status changes the events imply. The latest one wins over the status fetched on load. */
 const STATUS_FROM_EVENT: Record<string, InvestigationStatus> = {
   started: "running",
+  resumed: "running",
+  approval_requested: "awaiting_approval",
+  approval_decided: "running",
+  action_executed: "waiting_ci",
+  verification_result: "running",
   report: "completed",
   error: "failed",
   stopped: "stopped",
@@ -100,7 +114,7 @@ export function isLive(status: InvestigationStatus): boolean {
 }
 
 export function isStoppable(status: InvestigationStatus): boolean {
-  return status === "queued" || status === "running";
+  return status === "queued" || status === "running" || status === "awaiting_approval" || status === "waiting_ci";
 }
 
 export function lastOfType(events: InvestigationEvent[], type: string): InvestigationEvent | undefined {
@@ -145,8 +159,30 @@ export interface FindingCard {
   /** Other classes the AI considered for this test, and why it rejected each (at most 2). */
   alternatives: { classification: Classification; whyRejected: string }[];
   adjustedReason: string | null;
+  /** "In simple terms" for this test (from the report): the model's text or the template */
+  plain: PlainText | null;
   /** false while only the evidence check is in (the report adds links and the action) */
   final: boolean;
+}
+
+export interface PlainText {
+  whatBroke: string;
+  whatToDo: string;
+  source: "llm" | "template";
+}
+
+function plainText(value: unknown): PlainText | null {
+  if (!value || typeof value !== "object") return null;
+  const v = value as Record<string, unknown>;
+  const whatBroke = str(v.what_broke);
+  const whatToDo = str(v.what_to_do);
+  return whatBroke && whatToDo ? { whatBroke, whatToDo, source: v.source === "llm" ? "llm" : "template" } : null;
+}
+
+/** "tests/test_cart.py::test_total_with_tax[eu]" → "Total with tax". */
+export function humanTestName(testId: string): string {
+  const name = (testId.split("::").pop() ?? testId).replace(/\[.*$/, "").replace(/^test_/, "").replaceAll("_", " ").trim();
+  return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
 export interface UsageSummary {
@@ -231,6 +267,7 @@ function cardFrom(p: Record<string, unknown>, final: boolean, explanation = ""):
     explanation: str(p.explanation) ?? explanation,
     alternatives: alternatives(p.alternatives_considered),
     adjustedReason: str(p.adjusted_reason),
+    plain: plainText(p.plain_summary),
     final,
   };
 }
@@ -258,6 +295,8 @@ export interface Findings {
   summaryDraft: string; // the summary as it streams in
   report: ReportInfo | null;
   cacheHit: CacheHit | null;
+  /** One plain sentence about the verified outcome (only after CI verified an action). */
+  plainOutcome: string | null;
 }
 
 export function deriveFindings(events: InvestigationEvent[]): Findings {
@@ -270,6 +309,7 @@ export function deriveFindings(events: InvestigationEvent[]): Findings {
   let summaryDraft = "";
   let report: ReportInfo | null = null;
   let cacheHit: CacheHit | null = null;
+  let plainOutcome: string | null = null;
   const explanations = new Map<string, string>();
 
   for (const event of events) {
@@ -316,7 +356,12 @@ export function deriveFindings(events: InvestigationEvent[]): Findings {
       case "report_delta":
         summaryDraft += str(p.text) ?? "";
         break;
+      case "verification_result":
+        plainOutcome = str(p.plain_outcome) ?? plainOutcome;
+        break;
+      case "diagnosis_report": // the end of the diagnosis; the final "report" repeats it with the outcome
       case "report": {
+        if (event.type === "report") plainOutcome = str(p.plain_outcome) ?? plainOutcome;
         const list = Array.isArray(p.findings) ? (p.findings as Record<string, unknown>[]) : [];
         cards = list.map((f) => cardFrom(f, true)).filter((c): c is FindingCard => c !== null);
         report = {
@@ -332,6 +377,7 @@ export function deriveFindings(events: InvestigationEvent[]): Findings {
   }
   return {
     failingTests, failedSteps, failedJobsCount, errorMessage, stoppedMessage, cards, summaryDraft, report, cacheHit,
+    plainOutcome,
   };
 }
 
@@ -342,7 +388,9 @@ export function deriveFindings(events: InvestigationEvent[]): Findings {
 export function collapseSummaryDeltas(events: InvestigationEvent[]): InvestigationEvent[] {
   const deltas = events.filter((e) => e.type === "report_delta");
   if (deltas.length === 0) return events;
-  if (events.some((e) => e.type === "report")) return events.filter((e) => e.type !== "report_delta");
+  if (events.some((e) => e.type === "report" || e.type === "diagnosis_report")) {
+    return events.filter((e) => e.type !== "report_delta");
+  }
   const merged: InvestigationEvent = {
     ...deltas[0],
     payload: { text: deltas.map((e) => str(e.payload.text) ?? "").join("") },
@@ -413,11 +461,11 @@ export const CLASSIFICATION_DISPLAY: Record<Classification, { label: string; ton
   insufficient_evidence: { label: "Insufficient evidence", tone: "info" },
 };
 
-/** The recommended action as text (the buttons for it come in the next step). */
+/** The recommended action as text (the Action section below the cards offers the buttons). */
 export function actionText(action: string): string {
   switch (action) {
     case "fix":
-      return "Fix the code (a draft fix PR will be offered in a later step).";
+      return "Fix the code: see the proposed patch in Action.";
     case "rerun":
       return "Re-run the failed jobs.";
     case "human review":
@@ -443,4 +491,359 @@ export function usageLine(usage: UsageSummary): string {
 export function stepLogUrl(step: FailedStepFinding): string | null {
   if (!step.jobUrl) return null;
   return step.stepNumber ? `${step.jobUrl}#step:${step.stepNumber}:1` : step.jobUrl;
+}
+
+// ---------------------------------------------------------------- the action stage
+
+export type ActionKind = "fix_pr" | "rerun_failed_jobs";
+
+export interface ValidationCheck {
+  check: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface ActionProposal {
+  kind: ActionKind | null;
+  executable: boolean;
+  tests: string[];
+  knownFlaky: string[];
+  why: string;
+  whyNot: string;
+  humanCheck: string[];
+}
+
+export interface FixView {
+  seq: number;
+  attempt: number;
+  generation: number;
+  ok: boolean;
+  suggestedOnly: boolean;
+  diff: string;
+  files: string[];
+  linesChanged: number;
+  checks: ValidationCheck[];
+  rationale: string;
+  riskNotes: string;
+}
+
+export interface Link {
+  label: string;
+  url: string;
+}
+
+export interface ApprovalView {
+  seq: number;
+  actionId: string;
+  kind: ActionKind;
+  summary: string;
+  tests: string[];
+  diff: string | null;
+  files: string[];
+  linesChanged: number | null;
+  checks: ValidationCheck[];
+  rationale: string | null;
+  risks: string | null;
+  attempt: number | null;
+  noise: boolean;
+  links: Link[];
+}
+
+export interface CiStatusView {
+  kind: ActionKind;
+  status: string;
+  conclusion: string | null;
+  runUrl: string | null;
+  prUrl: string | null;
+  detail: string | null;
+}
+
+export interface VerificationView {
+  seq: number;
+  kind: ActionKind;
+  attempt: number | null;
+  noise: boolean;
+  outcome: string;
+  detail: string;
+  runUrl: string | null;
+  prUrl: string | null;
+  perTest: { testId: string; outcome: string }[];
+}
+
+export interface HandoverView {
+  reason: string;
+  tried: string[];
+  evidence: string[];
+  links: Link[];
+  lookAt: string[];
+}
+
+export interface ExecutedView {
+  kind: ActionKind;
+  prUrl: string | null;
+  branch: string | null;
+  runUrl: string | null;
+  rerunAttempt: number | null;
+}
+
+export type ActionPhase =
+  | "none" // nothing proposed (yet)
+  | "preparing" // proposed; a patch is being generated
+  | "suggested" // read-only: a suggested patch, never executed
+  | "awaiting_approval"
+  | "executing" // approved; pushing or triggering
+  | "waiting_ci"
+  | "done"; // a final report is in
+
+export interface ActionState {
+  phase: ActionPhase;
+  proposal: ActionProposal | null;
+  fix: FixView | null; // the latest generated patch
+  fixes: FixView[];
+  approval: ApprovalView | null; // the pending one, if any
+  rejected: { reason: string | null } | null;
+  executed: ExecutedView | null; // the latest executed action
+  ci: CiStatusView | null; // the latest CI status of the latest executed action
+  verifications: VerificationView[];
+  handover: HandoverView | null;
+  outcome: { outcome: string; detail: string } | null; // from the final report
+}
+
+function actionKind(value: unknown): ActionKind | null {
+  return value === "fix_pr" || value === "rerun_failed_jobs" ? value : null;
+}
+
+function checks(value: unknown): ValidationCheck[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((c): c is Record<string, unknown> => !!c && typeof c === "object")
+    .map((c) => ({ check: str(c.check) ?? "check", passed: c.passed === true, detail: str(c.detail) ?? "" }));
+}
+
+function links(value: unknown): Link[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((l) => {
+    const v = l && typeof l === "object" ? (l as Record<string, unknown>) : {};
+    const label = str(v.label);
+    const url = str(v.url);
+    return label && url && url.startsWith("https://") ? [{ label, url }] : [];
+  });
+}
+
+function numOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+export function deriveAction(events: InvestigationEvent[]): ActionState {
+  const state: ActionState = {
+    phase: "none", proposal: null, fix: null, fixes: [], approval: null, rejected: null, executed: null, ci: null,
+    verifications: [], handover: null, outcome: null,
+  };
+  for (const event of events) {
+    const p = event.payload;
+    switch (event.type) {
+      case "actions_proposed":
+        state.proposal = {
+          kind: actionKind(p.kind),
+          executable: p.executable === true,
+          tests: strList(p.tests),
+          knownFlaky: strList(p.known_flaky),
+          why: str(p.why) ?? "",
+          whyNot: str(p.why_not) ?? "",
+          humanCheck: strList(p.human_check),
+        };
+        state.phase = state.proposal.kind ? "preparing" : "none";
+        break;
+      case "fix_generated": {
+        const fix: FixView = {
+          seq: event.seq,
+          attempt: numOrNull(p.attempt) ?? 1,
+          generation: numOrNull(p.generation) ?? 1,
+          ok: p.ok === true,
+          suggestedOnly: p.suggested_only === true,
+          diff: str(p.diff) ?? "",
+          files: strList(p.files),
+          linesChanged: numOrNull(p.lines_changed) ?? 0,
+          checks: checks(p.validation_checks),
+          rationale: str(p.rationale) ?? "",
+          riskNotes: str(p.risk_notes) ?? "",
+        };
+        state.fixes.push(fix);
+        state.fix = fix;
+        if (fix.ok && fix.suggestedOnly) state.phase = "suggested";
+        break;
+      }
+      case "approval_requested": {
+        const kind = actionKind(p.kind);
+        const actionId = str(p.action_id);
+        if (!kind || !actionId) break;
+        state.approval = {
+          seq: event.seq,
+          actionId,
+          kind,
+          summary: str(p.summary) ?? "",
+          tests: strList(p.tests),
+          diff: str(p.diff),
+          files: strList(p.files),
+          linesChanged: numOrNull(p.lines_changed),
+          checks: checks(p.validation_checks),
+          rationale: str(p.rationale),
+          risks: str(p.risks),
+          attempt: numOrNull(p.attempt),
+          noise: p.noise === true,
+          links: links(p.evidence_links),
+        };
+        state.phase = "awaiting_approval";
+        break;
+      }
+      case "approval_decided":
+        if (state.approval && str(p.action_id) === state.approval.actionId) {
+          if (p.decision === "reject") state.rejected = { reason: str(p.reason) };
+          else state.phase = "executing";
+          state.approval = null;
+        }
+        break;
+      case "action_executed": {
+        const kind = actionKind(p.kind);
+        if (!kind) break;
+        state.executed = {
+          kind,
+          prUrl: str(p.pr_url),
+          branch: str(p.branch),
+          runUrl: str(p.run_url),
+          rerunAttempt: numOrNull(p.rerun_attempt),
+        };
+        state.ci = null;
+        state.phase = "waiting_ci";
+        break;
+      }
+      case "ci_status": {
+        const kind = actionKind(p.kind);
+        if (!kind) break;
+        state.ci = {
+          kind,
+          status: str(p.status) ?? "pending",
+          conclusion: str(p.conclusion),
+          runUrl: str(p.run_url),
+          prUrl: str(p.pr_url),
+          detail: str(p.detail),
+        };
+        break;
+      }
+      case "verification_result": {
+        const kind = actionKind(p.kind);
+        if (!kind) break;
+        const perTest = Array.isArray(p.per_test_outcomes)
+          ? (p.per_test_outcomes as Record<string, unknown>[]).flatMap((t) => {
+              const testId = str(t?.test_id);
+              return testId ? [{ testId, outcome: str(t.outcome) ?? "unknown" }] : [];
+            })
+          : [];
+        state.verifications.push({
+          seq: event.seq,
+          kind,
+          attempt: numOrNull(p.attempt),
+          noise: p.noise === true,
+          outcome: str(p.outcome) ?? "unknown",
+          detail: str(p.detail) ?? "",
+          runUrl: str(p.run_url),
+          prUrl: str(p.pr_url),
+          perTest,
+        });
+        state.phase = "executing"; // what follows: a retry, a re-run offer, a handover or the report
+        break;
+      }
+      case "handover":
+        state.handover = {
+          reason: str(p.reason) ?? "A person needs to look at this.",
+          tried: strList(p.tried),
+          evidence: strList(p.evidence),
+          links: links(p.links),
+          lookAt: strList(p.look_at),
+        };
+        break;
+      case "report": {
+        const v = p.verified_outcome && typeof p.verified_outcome === "object"
+          ? (p.verified_outcome as Record<string, unknown>)
+          : null;
+        if (v) state.outcome = { outcome: str(v.outcome) ?? "no_action", detail: str(v.detail) ?? "" };
+        if (state.phase !== "suggested") state.phase = "done";
+        state.approval = null;
+        break;
+      }
+    }
+  }
+  return state;
+}
+
+/** How each verified outcome reads, and its colour. Success is only ever stated from CI's verification. */
+export const OUTCOME_DISPLAY: Record<string, { title: string; tone: "pass" | "warn" | "fail" | "info" }> = {
+  verified_fixed: { title: "Verified by CI: the failing test now passes", tone: "pass" },
+  verified_fixed_flaky_noise: { title: "Fixed — CI red only due to known-flaky tests", tone: "warn" },
+  still_failing: { title: "Still failing", tone: "fail" },
+  new_failure: { title: "The fix caused a new failure", tone: "fail" },
+  verified_passed_on_rerun: { title: "Verified by CI: passed on re-run", tone: "pass" },
+  failed_again: { title: "Failed again on re-run", tone: "fail" },
+  timeout: { title: "No CI result in time", tone: "warn" },
+  handed_over: { title: "Handed over to a human", tone: "info" },
+  rejected_by_user: { title: "Rejected — nothing was executed", tone: "info" },
+  suggested_patch: { title: "Suggested patch only (actions disabled for this repository)", tone: "info" },
+  no_action: { title: "No automatic action", tone: "info" },
+};
+
+export function outcomeDisplay(outcome: string): { title: string; tone: "pass" | "warn" | "fail" | "info" } {
+  return OUTCOME_DISPLAY[outcome] ?? { title: outcome.replaceAll("_", " "), tone: "info" };
+}
+
+/** A unified diff as display lines: kind and the old/new line numbers from the hunk headers. */
+export interface DiffLine {
+  kind: "file" | "hunk" | "add" | "del" | "ctx";
+  text: string;
+  oldNo: number | null;
+  newNo: number | null;
+}
+
+export function parseUnifiedDiff(diff: string): DiffLine[] {
+  const out: DiffLine[] = [];
+  let oldNo = 0;
+  let newNo = 0;
+  for (const raw of diff.split("\n")) {
+    if (raw === "" || raw.startsWith("\\")) continue;
+    if (raw.startsWith("--- ")) continue;
+    if (raw.startsWith("+++ ")) {
+      out.push({ kind: "file", text: raw.slice(4).replace(/^b\//, ""), oldNo: null, newNo: null });
+      continue;
+    }
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
+    if (hunk) {
+      oldNo = Number(hunk[1]);
+      newNo = Number(hunk[2]);
+      out.push({ kind: "hunk", text: raw, oldNo: null, newNo: null });
+    } else if (raw.startsWith("+")) {
+      out.push({ kind: "add", text: raw.slice(1), oldNo: null, newNo: newNo++ });
+    } else if (raw.startsWith("-")) {
+      out.push({ kind: "del", text: raw.slice(1), oldNo: oldNo++, newNo: null });
+    } else {
+      out.push({ kind: "ctx", text: raw.slice(1), oldNo: oldNo++, newNo: newNo++ });
+    }
+  }
+  return out;
+}
+
+const CHECK_LABELS: Record<string, string> = {
+  "answer.schema": "The AI's answer matched the fix format",
+  "edits.present": "At least one edit",
+  "edits.old_snippet_found_once": "Each edit's original text found exactly once",
+  "edits.differs_from_previous_attempt": "Different from the patch that already failed",
+  "scope.no_test_files": "No test files changed",
+  "scope.no_workflow_files": "No workflow files changed",
+  "scope.max_2_source_files": "At most 2 source files",
+  "scope.no_new_or_deleted_files": "No new or deleted files",
+  "scope.max_40_lines": "At most 40 lines changed",
+  "syntax.parses": "The patched file parses",
+  "signatures.unchanged": "Function signatures unchanged",
+};
+
+export function checkLabel(check: string): string {
+  return CHECK_LABELS[check] ?? check.replaceAll("_", " ").replaceAll(".", ": ");
 }

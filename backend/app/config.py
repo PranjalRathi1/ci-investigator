@@ -47,6 +47,12 @@ class Settings(BaseModel):
     max_output_tokens_agent_step: str | None = None
     max_output_tokens_diagnose: str | None = None
     max_output_tokens_summary: str | None = None
+    # Action stage (fix PR / re-run): tokens kept back for it during the diagnosis, its output cap, and caps on
+    # executed actions
+    fix_stage_reserve_tokens: str | None = None
+    max_output_tokens_fix: str | None = None
+    max_actions_per_day: str | None = None
+    max_actions_per_ip_per_day: str | None = None
     rate_limit_per_hour: str | None = None
     rate_limit_per_day: str | None = None
     max_concurrent_investigations: str | None = None

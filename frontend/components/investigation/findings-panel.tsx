@@ -1,5 +1,8 @@
-import type { ReactNode } from "react";
+"use client";
 
+import { useState, useSyncExternalStore, type ReactNode } from "react";
+
+import { ActionSection } from "@/components/investigation/action-section";
 import { ClassificationBadge, RuleCheckList } from "@/components/investigation/timeline";
 import { BreakableId, ChevronIcon, ExternalLink, StatusLamp, StatusPill } from "@/components/primitives";
 import type { InvestigationStatus } from "@/lib/api";
@@ -7,9 +10,12 @@ import {
   CLASSIFICATION_DISPLAY,
   actionText,
   groupRuleChecks,
+  humanTestName,
   isLive,
+  outcomeDisplay,
   stepLogUrl,
   usageLine,
+  type ActionState,
   type Classification,
   type FindingCard,
   type Findings,
@@ -21,8 +27,18 @@ import { STATUS_DISPLAY, plural, type Tone } from "@/lib/status";
  * add a <FindingsSection> for each new kind of finding (diagnosis, evidence,
  * approval card) without touching the others.
  */
-export function FindingsPanel({ status, findings }: { status: InvestigationStatus; findings: Findings }) {
-  const headline = headlineFor(status, findings);
+export function FindingsPanel({
+  investigationId,
+  status,
+  findings,
+  action,
+}: {
+  investigationId: string;
+  status: InvestigationStatus;
+  findings: Findings;
+  action: ActionState;
+}) {
+  const headline = headlineFor(status, findings, action);
   const display = STATUS_DISPLAY[status];
 
   return (
@@ -36,6 +52,8 @@ export function FindingsPanel({ status, findings }: { status: InvestigationStatu
         </StatusPill>
       </div>
 
+      <PlainTerms cards={findings.cards} outcome={findings.plainOutcome} />
+
       <div className="px-4 py-4" aria-live="polite">
         <p className="flex items-start gap-2.5 text-lg font-semibold">
           <span className="mt-2.5 flex">
@@ -46,70 +64,141 @@ export function FindingsPanel({ status, findings }: { status: InvestigationStatu
         {headline.detail ? <p className="mt-1 pl-[1.125rem] text-sm text-ink-2">{headline.detail}</p> : null}
       </div>
 
-      {findings.report || findings.summaryDraft ? (
-        <FindingsSection title="Summary">
-          <p className="whitespace-pre-wrap">{findings.report?.summary || findings.summaryDraft}</p>
-          {findings.report?.budgetLimited ? (
-            <p className="mt-2 text-sm text-warn">
-              Budget limited: {findings.report.budgetReason ?? "the AI budget ran out."}
-            </p>
-          ) : null}
-          {findings.report ? (
-            <p className="mt-2 font-mono text-mono-sm text-ink-2 tabular-nums">
-              {usageLine(findings.report.usage)}
-              {findings.cacheHit ? " (cached result)" : ""}
-            </p>
-          ) : null}
-        </FindingsSection>
-      ) : null}
+      <ActionSection investigationId={investigationId} action={action} />
 
-      {findings.cards.map((card) => (
-        <FindingCardSection key={card.testId} card={card} />
-      ))}
+      <TechnicalDetails>
+        {findings.report || findings.summaryDraft ? (
+          <FindingsSection title="Summary">
+            <p className="whitespace-pre-wrap">{findings.report?.summary || findings.summaryDraft}</p>
+            {findings.report?.budgetLimited ? (
+              <p className="mt-2 text-sm text-warn">
+                Budget limited: {findings.report.budgetReason ?? "the AI budget ran out."}
+              </p>
+            ) : null}
+            {findings.report ? (
+              <p className="mt-2 font-mono text-mono-sm text-ink-2 tabular-nums">
+                {usageLine(findings.report.usage)}
+                {findings.cacheHit ? " (cached result)" : ""}
+              </p>
+            ) : null}
+          </FindingsSection>
+        ) : null}
 
-      {findings.cards.length === 0 && findings.failingTests.length > 0 ? (
-        <FindingsSection title="Failing tests" count={findings.failingTests.length}>
-          <ul className="flex flex-col gap-1.5">
-            {findings.failingTests.map((testId) => (
-              <li key={testId} className="font-mono text-mono-sm break-words text-fail">
-                <BreakableId value={testId} />
-              </li>
-            ))}
-          </ul>
-        </FindingsSection>
-      ) : null}
+        {findings.cards.map((card) => (
+          <FindingCardSection
+            key={card.testId}
+            card={card}
+            watchedInFixPr={action.proposal?.kind === "fix_pr" && action.proposal.knownFlaky.includes(card.testId)}
+          />
+        ))}
 
-      {findings.failedSteps.length > 0 ? (
-        <FindingsSection title={findings.failedSteps.length === 1 ? "Failed step" : "Failed steps"}>
-          <ul className="flex flex-col gap-2.5">
-            {findings.failedSteps.map((step, index) => {
-              const url = stepLogUrl(step);
-              return (
-                <li key={`${step.jobName}-${index}`} className="flex flex-col gap-0.5">
-                  <span className="font-medium [overflow-wrap:anywhere]">
-                    {step.stepName ?? "No failed step recorded"}
-                  </span>
-                  <span className="text-sm text-ink-2 [overflow-wrap:anywhere]">
-                    {step.stepNumber ? `Step ${step.stepNumber} of job ` : "Job "}
-                    {step.jobName}
-                  </span>
-                  {url ? (
-                    <ExternalLink href={url} className="text-sm">
-                      Job log
-                    </ExternalLink>
-                  ) : null}
+        {findings.cards.length === 0 && findings.failingTests.length > 0 ? (
+          <FindingsSection title="Failing tests" count={findings.failingTests.length}>
+            <ul className="flex flex-col gap-1.5">
+              {findings.failingTests.map((testId) => (
+                <li key={testId} className="font-mono text-mono-sm break-words text-fail">
+                  <BreakableId value={testId} />
                 </li>
-              );
-            })}
-          </ul>
-        </FindingsSection>
-      ) : null}
+              ))}
+            </ul>
+          </FindingsSection>
+        ) : null}
+
+        {findings.failedSteps.length > 0 ? (
+          <FindingsSection title={findings.failedSteps.length === 1 ? "Failed step" : "Failed steps"}>
+            <ul className="flex flex-col gap-2.5">
+              {findings.failedSteps.map((step, index) => {
+                const url = stepLogUrl(step);
+                return (
+                  <li key={`${step.jobName}-${index}`} className="flex flex-col gap-0.5">
+                    <span className="font-medium [overflow-wrap:anywhere]">
+                      {step.stepName ?? "No failed step recorded"}
+                    </span>
+                    <span className="text-sm text-ink-2 [overflow-wrap:anywhere]">
+                      {step.stepNumber ? `Step ${step.stepNumber} of job ` : "Job "}
+                      {step.jobName}
+                    </span>
+                    {url ? (
+                      <ExternalLink href={url} className="text-sm">
+                        Job log
+                      </ExternalLink>
+                    ) : null}
+                  </li>
+                );
+              })}
+            </ul>
+          </FindingsSection>
+        ) : null}
+      </TechnicalDetails>
     </section>
   );
 }
 
+/**
+ * "In simple terms": one calm paragraph per failing test (what broke, what to do) and, once CI has
+ * verified an action, one sentence about the outcome. No badges, no ids, no jargon.
+ */
+function PlainTerms({ cards, outcome }: { cards: FindingCard[]; outcome: string | null }) {
+  const explained = cards.filter((card) => card.plain);
+  if (explained.length === 0) return null;
+  return (
+    <section aria-labelledby="plain-heading" className="border-b border-rule px-4 py-4">
+      <h3 id="plain-heading" className="legend">
+        In simple terms
+      </h3>
+      <div className="mt-2.5 flex flex-col gap-3">
+        {explained.map((card) => (
+          <div key={card.testId}>
+            {explained.length > 1 ? <p className="text-sm text-ink-2">{humanTestName(card.testId)}</p> : null}
+            <p>
+              <span className="font-medium">What broke:</span> {card.plain?.whatBroke}{" "}
+              <span className="font-medium">What to do:</span> {card.plain?.whatToDo}
+            </p>
+          </div>
+        ))}
+        {outcome ? (
+          <p>
+            <span className="font-medium">Result:</span> {outcome}
+          </p>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+const DESKTOP = "(min-width: 64rem)"; // Tailwind's lg: where the panel sits next to the timeline
+
+function subscribeDesktop(onChange: () => void): () => void {
+  const query = window.matchMedia(DESKTOP);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+}
+
+/** The technical sections: expanded on desktop, collapsed on mobile (until the reader opens them). */
+function TechnicalDetails({ children }: { children: ReactNode }) {
+  const desktop = useSyncExternalStore(subscribeDesktop, () => window.matchMedia(DESKTOP).matches, () => true);
+  const [chosen, setChosen] = useState<boolean | null>(null);
+  const open = chosen ?? desktop;
+  return (
+    <details
+      open={open}
+      onToggle={(event) => {
+        const next = event.currentTarget.open;
+        if (next !== open) setChosen(next);
+      }}
+      className="group border-t border-rule"
+    >
+      <summary className="flex items-center gap-2 px-4 py-3 text-sm font-medium text-ink-2 select-none hover:text-ink [&::-webkit-details-marker]:hidden">
+        <ChevronIcon />
+        Technical details
+      </summary>
+      {children}
+    </details>
+  );
+}
+
 /** One failing test as the evidence rules decided it. */
-function FindingCardSection({ card }: { card: FindingCard }) {
+function FindingCardSection({ card, watchedInFixPr }: { card: FindingCard; watchedInFixPr: boolean }) {
   const lines = card.lines ? `:${card.lines.start}${card.lines.end !== card.lines.start ? `-${card.lines.end}` : ""}` : "";
   return (
     <div className="border-t border-rule px-4 py-4">
@@ -181,7 +270,9 @@ function FindingCardSection({ card }: { card: FindingCard }) {
       {card.action ? (
         <p className="mt-3 text-sm">
           <span className="legend mr-2">Action</span>
-          {actionText(card.action)}
+          {watchedInFixPr
+            ? "Known flaky: watched in the fix PR's CI, so no separate re-run (a regression in the same run needs the fix)."
+            : actionText(card.action)}
         </p>
       ) : null}
     </div>
@@ -251,7 +342,7 @@ interface Headline {
 }
 
 /** The one fact that must be readable in two seconds. */
-function headlineFor(status: InvestigationStatus, findings: Findings): Headline {
+function headlineFor(status: InvestigationStatus, findings: Findings, action: ActionState): Headline {
   const firstStep = findings.failedSteps[0];
   // e.g. "Run tests · job test (3.13)"
   const where = firstStep ? [firstStep.stepName, `job ${firstStep.jobName}`].filter(Boolean).join(" · ") : null;
@@ -266,12 +357,13 @@ function headlineFor(status: InvestigationStatus, findings: Findings): Headline 
     const present = order.filter((c) => counts.has(c));
     const title = present.map((c) => `${counts.get(c)} ${label(c)}`).join(" · ");
     const top = present[0];
-    return {
-      title,
-      detail: findings.report ? null : "Checking the evidence…",
-      tone: CLASSIFICATION_DISPLAY[top].tone,
-      live: !findings.report,
-    };
+    let detail: string | null = findings.report ? null : "Checking the evidence…";
+    let live = !findings.report;
+    if (status === "awaiting_approval") detail = "Your approval is needed: see Action below.";
+    else if (status === "waiting_ci") [detail, live] = ["Waiting for CI to verify the action…", true];
+    else if (action.outcome && action.outcome.outcome !== "no_action") detail = outcomeDisplay(action.outcome.outcome).title;
+    else if (findings.report && action.phase === "preparing") [detail, live] = ["Preparing the action…", true];
+    return { title, detail, tone: CLASSIFICATION_DISPLAY[top].tone, live };
   }
   if (findings.failingTests.length > 0) {
     return {

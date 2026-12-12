@@ -10,7 +10,8 @@ class FakeStore:
     FUNCTIONS = ("create_investigation", "set_status", "append_event", "list_events_after", "list_events",
                  "get_investigation", "replay_events", "record_llm_usage", "tokens_used_today",
                  "count_investigations_since", "find_inflight", "get_investigation_cache",
-                 "put_investigation_cache", "tool_cache_get", "tool_cache_put")
+                 "put_investigation_cache", "tool_cache_get", "tool_cache_put", "create_action", "get_action",
+                 "decide_action", "update_action", "count_approved_actions_since", "list_investigations_by_status")
 
     def __init__(self):
         self.investigations: dict[uuid.UUID, dict] = {}
@@ -18,6 +19,7 @@ class FakeStore:
         self.usage: list[dict] = []
         self.inv_cache: dict[str, dict] = {}
         self.tools: dict[str, tuple[str, int | None]] = {}
+        self.actions: dict[tuple[uuid.UUID, str], dict] = {}
         self.now = lambda: datetime.now(UTC)
 
     def install(self, monkeypatch) -> None:
@@ -95,12 +97,11 @@ class FakeStore:
         entry = self.inv_cache.get(cache_key)
         if entry is None or self.now() - entry["created_at"] > timedelta(seconds=max_age_seconds):
             return None
-        if self.investigations[entry["investigation_id"]]["status"] != "completed":
-            return None
         return dict(entry)
 
-    async def put_investigation_cache(self, cache_key, investigation_id):
-        self.inv_cache[cache_key] = {"investigation_id": investigation_id, "created_at": self.now()}
+    async def put_investigation_cache(self, cache_key, investigation_id, diagnosis):
+        self.inv_cache[cache_key] = {"investigation_id": investigation_id, "created_at": self.now(),
+                                     "diagnosis": diagnosis}
 
     async def tool_cache_get(self, cache_key):
         entry = self.tools.get(cache_key)
@@ -108,3 +109,37 @@ class FakeStore:
 
     async def tool_cache_put(self, cache_key, tool, result, ttl_seconds):
         self.tools[cache_key] = (result, ttl_seconds)
+
+    # actions
+    async def create_action(self, investigation_id, action_id, kind, payload):
+        self.actions.setdefault((investigation_id, action_id), {
+            "investigation_id": investigation_id, "action_id": action_id, "kind": kind, "payload": payload,
+            "status": "pending", "approver_ip_hash": None, "decided_at": None, "result": None,
+            "created_at": self.now()})
+        return dict(self.actions[(investigation_id, action_id)])
+
+    async def get_action(self, investigation_id, action_id):
+        row = self.actions.get((investigation_id, action_id))
+        return dict(row) if row else None
+
+    async def decide_action(self, investigation_id, action_id, status, approver_ip_hash):
+        row = self.actions.get((investigation_id, action_id))
+        if row is None or row["status"] != "pending":
+            return None
+        row.update(status=status, approver_ip_hash=approver_ip_hash, decided_at=self.now())
+        return dict(row)
+
+    async def update_action(self, investigation_id, action_id, status, result=None):
+        row = self.actions[(investigation_id, action_id)]
+        row["status"] = status
+        if result is not None:
+            row["result"] = result
+
+    async def count_approved_actions_since(self, since, approver_ip_hash=None):
+        return sum(1 for a in self.actions.values()
+                   if a["status"] in ("approved", "executed", "failed") and a["decided_at"] and a["decided_at"] >= since
+                   and (approver_ip_hash is None or a["approver_ip_hash"] == approver_ip_hash))
+
+    async def list_investigations_by_status(self, statuses):
+        return [dict(i) for i in sorted(self.investigations.values(), key=lambda i: i["created_at"])
+                if i["status"] in statuses]

@@ -111,3 +111,10 @@ class PullRequest(BaseModel):
     draft: bool
     head_branch: str
     base_branch: str
+
+
+class RepoInfo(BaseModel):
+    full_name: str
+    description: str | None = None
+    topics: list[str] = []
+    default_branch: str | None = None

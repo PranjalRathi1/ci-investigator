@@ -90,3 +90,24 @@ export function cancelInvestigation(id: string): Promise<{ id: string; status: "
 export function eventsUrl(id: string): string {
   return `${API_URL}/investigations/${encodeURIComponent(id)}/events`;
 }
+
+/** Approve the pending action: the investigation resumes and executes it. 409: stale or changed; 429: action caps. */
+export function approveAction(id: string, actionId: string): Promise<{ status: "approved" }> {
+  return request(`/investigations/${encodeURIComponent(id)}/actions/${encodeURIComponent(actionId)}/approve`, {
+    method: "POST",
+  });
+}
+
+/** Reject the pending action: nothing is executed and the investigation completes. */
+export function rejectAction(id: string, actionId: string, reason?: string): Promise<{ status: "rejected" }> {
+  return request(`/investigations/${encodeURIComponent(id)}/actions/${encodeURIComponent(actionId)}/reject`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason: reason?.trim() || null }),
+  });
+}
+
+/** Continue an interrupted investigation from its last checkpoint. */
+export function resumeInvestigation(id: string): Promise<{ status: "running" }> {
+  return request(`/investigations/${encodeURIComponent(id)}/resume`, { method: "POST" });
+}

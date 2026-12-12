@@ -38,9 +38,11 @@ The backend reads its settings from environment variables. A `.env` file is opti
    | `ALLOW_LIVE_LLM` | `true` to let the agent call OpenAI. Any other value (or unset) refuses every AI call: the kill switch |
    | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_HOST` | optional: tracing. Without the keys, tracing is off and a warning is logged at startup |
    | `MCP_URL` | optional: leave unset. Defaults to `http://127.0.0.1:$PORT/mcp` (Render sets `PORT`) |
-   | `MAX_TOKENS_PER_INVESTIGATION`, `MAX_LLM_CALLS_PER_INVESTIGATION`, `MAX_TOOL_CALLS_PER_INVESTIGATION` | optional: `40000`, `10`, `10` |
+   | `MAX_TOKENS_PER_INVESTIGATION`, `MAX_LLM_CALLS_PER_INVESTIGATION`, `MAX_TOOL_CALLS_PER_INVESTIGATION` | optional: `60000`, `10`, `10` (the token cap covers diagnosis + fix stage) |
+   | `FIX_STAGE_RESERVE_TOKENS` | optional: `20000`, the part of the per-investigation cap the diagnosis may not use, kept for generating a fix |
    | `DAILY_TOKEN_LIMIT` | optional: `500000` tokens per UTC day; over it, new investigations get 429 |
-   | `MAX_OUTPUT_TOKENS_AGENT_STEP`, `MAX_OUTPUT_TOKENS_DIAGNOSE`, `MAX_OUTPUT_TOKENS_SUMMARY` | optional: `500`, `1200`, `250` |
+   | `MAX_OUTPUT_TOKENS_AGENT_STEP`, `MAX_OUTPUT_TOKENS_DIAGNOSE`, `MAX_OUTPUT_TOKENS_SUMMARY`, `MAX_OUTPUT_TOKENS_FIX` | optional: `500`, `1200`, `600` (summary + plain-language lines), `800` |
+   | `MAX_ACTIONS_PER_DAY`, `MAX_ACTIONS_PER_IP_PER_DAY` | optional: `10` approved actions per UTC day in total, `3` per client IP in 24 h. Over a cap, Approve answers 429 and nothing is executed |
    | `RATE_LIMIT_PER_HOUR`, `RATE_LIMIT_PER_DAY`, `MAX_CONCURRENT_INVESTIGATIONS` | optional: `5`, `15`, `2` |
    | `OPENAI_PRICE_INPUT_PER_1M`, `OPENAI_PRICE_CACHED_INPUT_PER_1M`, `OPENAI_PRICE_OUTPUT_PER_1M` | optional: USD per 1M tokens, for the cost estimate. Unset = no cost shown |
 

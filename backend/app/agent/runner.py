@@ -13,22 +13,24 @@ from typing import Any
 
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.tools import load_mcp_tools
+from langgraph.types import Command
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
-from app.agent.budget import BudgetLimits, Prices
+from app.agent.budget import BudgetLimits, Prices, empty_usage
 from app.agent.graph import AgentDeps, build_graph
 from app.agent.llm import make_chat_model, openai_model_name
 from app.agent.tracing import trace_config
 from app.agent.version import AGENT_VERSION
-from app.config import get_settings, mcp_internal_token, mcp_url
+from app.config import frontend_origins, get_settings, mcp_internal_token, mcp_url
 from app.db import repo
+from app.github.client import GitHubClient
 from app.mcp_server.server import LOG_CACHE, read_only_github
 from app.mcp_server.tool_cache import DbToolCache
 from app.pipeline.ingest import default_github, run_guarded
 
 MCP_TIMEOUT_SECONDS = 180  # get_test_history may download many logs
-RECURSION_LIMIT = 60
+RECURSION_LIMIT = 80
 
 DepsProvider = Callable[[], AbstractAsyncContextManager[AgentDeps]]
 
@@ -50,13 +52,41 @@ async def production_deps() -> AsyncIterator[AgentDeps]:
             model_factory=make_chat_model, model_name=openai_model_name(), tools=tools,
             github_factory=default_github, verifier_github=read_only_github, log_cache=LOG_CACHE,
             tool_cache=DbToolCache(), limits=BudgetLimits.from_settings(settings),
-            prices=Prices.from_settings(settings),
+            prices=Prices.from_settings(settings), write_github=write_github,
+            app_url=frontend_origins(settings)[0],
         )
 
 
-async def run_investigation(investigation_id: uuid.UUID, deps_provider: DepsProvider, checkpointer: Any) -> None:
-    """The background task of POST /investigations. Never leaves the status on 'running'."""
+def write_github() -> GitHubClient:
+    """The client that executes approved actions. Its write guard refuses any repo but DEMO_REPO."""
+    return GitHubClient(get_settings("GITHUB_READ_TOKEN", "GITHUB_WRITE_TOKEN", "DEMO_REPO"))
 
+
+async def run_investigation(investigation_id: uuid.UUID, deps_provider: DepsProvider, checkpointer: Any,
+                            cached: dict | None = None) -> None:
+    """The background task of POST /investigations. Never leaves the status on 'running'.
+
+    ``cached`` (a cache hit) is the snapshot of a gated diagnosis: then only the action stage runs, fresh."""
+    start: dict = {"investigation_id": str(investigation_id)}
+    if cached is not None:
+        inv = await repo.get_investigation(investigation_id) or {}
+        diagnosis = cached["diagnosis"]
+        start |= {**diagnosis, "facts": {**diagnosis["facts"], "mode": inv.get("mode", diagnosis["facts"]["mode"])},
+                  "from_cache": True, "cached_from": str(cached["investigation_id"]), "usage": empty_usage(),
+                  "agent_stop": None, "tool_limit_reached": False, "diagnosis": None}
+    await _run_graph(investigation_id, deps_provider, checkpointer, start)
+
+
+async def resume_investigation(investigation_id: uuid.UUID, deps_provider: DepsProvider, checkpointer: Any,
+                               answer: dict | None = None) -> None:
+    """Continue the investigation's LangGraph thread: with ``answer`` (an approval decision) at its pending
+    interrupt, or without one from its last checkpoint (recovery). A thread with no checkpoint starts over."""
+    command: Any = Command(resume=answer) if answer is not None else None
+    await _run_graph(investigation_id, deps_provider, checkpointer, command, resume=True)
+
+
+async def _run_graph(investigation_id: uuid.UUID, deps_provider: DepsProvider, checkpointer: Any, graph_input: Any,
+                     resume: bool = False) -> None:
     async def work() -> None:
         async with deps_provider() as deps:
             graph = build_graph(deps, checkpointer)
@@ -67,7 +97,12 @@ async def run_investigation(investigation_id: uuid.UUID, deps_provider: DepsProv
                 "recursion_limit": RECURSION_LIMIT,
                 **trace_config(inv_id, facts_hint["repo"], facts_hint["run_id"], AGENT_VERSION, deps.model_name),
             }
-            await graph.ainvoke({"investigation_id": inv_id}, config)
+            payload = graph_input
+            if resume and graph_input is None and not (await graph.aget_state(config)).next:
+                payload = {"investigation_id": inv_id}  # nothing checkpointed yet: start over
+            # "sync": each step's checkpoint is written before the next step starts, so a restart resumes after
+            # the last finished step (an executed action is never forgotten).
+            await graph.ainvoke(payload, config, durability="sync")
 
     await run_guarded(investigation_id, work)
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useTransition } from "react";
 
 import { FindingsPanel } from "@/components/investigation/findings-panel";
 import { InvestigationSkeleton, NotFoundState, UnreachableState } from "@/components/investigation/page-states";
@@ -17,13 +17,14 @@ import {
   useInvestigation,
   type Connection,
 } from "@/components/investigation/use-investigation";
-import { Notice, buttonSecondary } from "@/components/primitives";
-import type { Investigation } from "@/lib/api";
+import { Notice, RetryIcon, buttonSecondary } from "@/components/primitives";
+import { ApiError, resumeInvestigation, type Investigation } from "@/lib/api";
 import {
-  TERMINAL_EVENT_TYPES,
   collapseSummaryDeltas,
+  deriveAction,
   deriveFindings,
   deriveStatus,
+  hasEnded,
   lastOfType,
   str,
   type InvestigationEvent,
@@ -62,7 +63,8 @@ function InvestigationScreen({
   const status = deriveStatus(investigation.status, events);
   const findings = deriveFindings(events);
   const summary = lastOfType(events, "run_summary")?.payload ?? {};
-  const ended = events.some((e) => TERMINAL_EVENT_TYPES.has(e.type));
+  const action = deriveAction(events);
+  const ended = hasEnded(events);
   const noEvents = events.length === 0;
   const slowStart = useAfterDelay(noEvents, SLOW_START_MS) && noEvents;
   const latest = events[events.length - 1];
@@ -91,7 +93,7 @@ function InvestigationScreen({
       {/* Findings come first in the DOM and on small screens; on desktop they sit in a sticky right column. */}
       <div className="mx-auto grid w-full max-w-[80rem] items-start gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[minmax(0,1fr)_24rem] lg:gap-8">
         <aside className="lg:sticky lg:top-6 lg:col-start-2 lg:row-start-1">
-          <FindingsPanel status={status} findings={findings} />
+          <FindingsPanel investigationId={investigation.id} status={status} findings={findings} action={action} />
         </aside>
 
         <section aria-labelledby="timeline-heading" className="min-w-0 lg:col-start-1 lg:row-start-1">
@@ -119,6 +121,12 @@ function InvestigationScreen({
                   </button>
                 </span>
               </Notice>
+            </div>
+          ) : null}
+
+          {status === "interrupted" && ended ? (
+            <div className="mb-3">
+              <ResumeControl investigationId={investigation.id} onResumed={onReconnect} />
             </div>
           ) : null}
 
@@ -161,6 +169,39 @@ function InvestigationScreen({
         </section>
       </div>
     </div>
+  );
+}
+
+/** Resume: POST /resume continues the LangGraph thread from its last checkpoint; the stream is reopened. */
+function ResumeControl({ investigationId, onResumed }: { investigationId: string; onResumed: () => void }) {
+  const [isPending, startTransition] = useTransition();
+  const [problem, setProblem] = useState<string | null>(null);
+  const resume = () => {
+    setProblem(null);
+    startTransition(async () => {
+      try {
+        await resumeInvestigation(investigationId);
+        onResumed();
+      } catch (error) {
+        setProblem(error instanceof ApiError ? error.message : "Couldn't resume the investigation.");
+      }
+    });
+  };
+  return (
+    <Notice tone="warn" role="status">
+      <span className="flex flex-wrap items-center gap-3">
+        The server stopped before this investigation finished.
+        <button type="button" onClick={resume} disabled={isPending} className={buttonSecondary}>
+          <RetryIcon />
+          {isPending ? "Resuming…" : "Resume from last checkpoint"}
+        </button>
+      </span>
+      {problem ? (
+        <span role="alert" className="mt-1 block text-fail">
+          {problem}
+        </span>
+      ) : null}
+    </Notice>
   );
 }
 

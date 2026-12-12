@@ -163,29 +163,29 @@ async def find_inflight(cache_key: str) -> uuid.UUID | None:
 
 
 async def get_investigation_cache(cache_key: str, max_age_seconds: int) -> dict[str, Any] | None:
-    """The cached investigation for this key, if it is younger than max_age and still completed."""
+    """The cached diagnosis for this key, if younger than max_age. A row is written only when a diagnosis
+    completed (not budget-limited), so what happened to its actions later does not matter."""
     async with get_pool().connection() as conn:
         cur = conn.cursor(row_factory=dict_row)
         await cur.execute(
             """
-            SELECT c.investigation_id, c.created_at FROM investigation_cache c
-            JOIN investigations i ON i.id = c.investigation_id
-            WHERE c.cache_key = %s AND i.status = 'completed'
-              AND c.created_at > now() - make_interval(secs => %s)
+            SELECT investigation_id, created_at, diagnosis FROM investigation_cache
+            WHERE cache_key = %s AND diagnosis IS NOT NULL AND created_at > now() - make_interval(secs => %s)
             """,
             (cache_key, max_age_seconds),
         )
         return await cur.fetchone()
 
 
-async def put_investigation_cache(cache_key: str, investigation_id: uuid.UUID) -> None:
+async def put_investigation_cache(cache_key: str, investigation_id: uuid.UUID, diagnosis: dict) -> None:
     async with get_pool().connection() as conn:
         await conn.execute(
             """
-            INSERT INTO investigation_cache (cache_key, investigation_id) VALUES (%s, %s)
-            ON CONFLICT (cache_key) DO UPDATE SET investigation_id = EXCLUDED.investigation_id, created_at = now()
+            INSERT INTO investigation_cache (cache_key, investigation_id, diagnosis) VALUES (%s, %s, %s)
+            ON CONFLICT (cache_key) DO UPDATE
+              SET investigation_id = EXCLUDED.investigation_id, diagnosis = EXCLUDED.diagnosis, created_at = now()
             """,
-            (cache_key, investigation_id),
+            (cache_key, investigation_id, Jsonb(diagnosis)),
         )
 
 
@@ -212,3 +212,81 @@ async def tool_cache_put(cache_key: str, tool: str, result: str, ttl_seconds: in
             """,
             (cache_key, tool, result, ttl_seconds, ttl_seconds),
         )
+
+
+# ---------------------------------------------------------------- actions (fix PR / re-run)
+
+ACTION_STATUSES = ("pending", "approved", "rejected", "executed", "failed")
+APPROVED_STATUSES = ("approved", "executed", "failed")  # what the action caps count
+
+
+async def create_action(investigation_id: uuid.UUID, action_id: str, kind: str, payload: dict) -> dict[str, Any]:
+    """Store a proposed action (pending). Idempotent: an existing row is returned unchanged."""
+    async with get_pool().connection() as conn:
+        await conn.execute(
+            """
+            INSERT INTO actions (investigation_id, action_id, kind, payload) VALUES (%s, %s, %s, %s)
+            ON CONFLICT (investigation_id, action_id) DO NOTHING
+            """,
+            (investigation_id, action_id, kind, Jsonb(payload)),
+        )
+    return await get_action(investigation_id, action_id)
+
+
+async def get_action(investigation_id: uuid.UUID, action_id: str) -> dict[str, Any] | None:
+    async with get_pool().connection() as conn:
+        cur = conn.cursor(row_factory=dict_row)
+        await cur.execute("SELECT * FROM actions WHERE investigation_id = %s AND action_id = %s",
+                          (investigation_id, action_id))
+        return await cur.fetchone()
+
+
+async def decide_action(investigation_id: uuid.UUID, action_id: str, status: str,
+                        approver_ip_hash: str | None) -> dict[str, Any] | None:
+    """pending -> approved/rejected, atomically. None if the action is not pending (any more)."""
+    if status not in ("approved", "rejected"):
+        raise ValueError(f"Not a decision: {status!r}")
+    async with get_pool().connection() as conn:
+        cur = conn.cursor(row_factory=dict_row)
+        await cur.execute(
+            """
+            UPDATE actions SET status = %s, approver_ip_hash = %s, decided_at = now(), updated_at = now()
+            WHERE investigation_id = %s AND action_id = %s AND status = 'pending'
+            RETURNING *
+            """,
+            (status, approver_ip_hash, investigation_id, action_id),
+        )
+        return await cur.fetchone()
+
+
+async def update_action(investigation_id: uuid.UUID, action_id: str, status: str, result: dict | None = None) -> None:
+    if status not in ACTION_STATUSES:
+        raise ValueError(f"Unknown action status: {status!r}")
+    async with get_pool().connection() as conn:
+        await conn.execute(
+            """
+            UPDATE actions SET status = %s, result = COALESCE(%s, result), updated_at = now()
+            WHERE investigation_id = %s AND action_id = %s
+            """,
+            (status, Jsonb(result) if result is not None else None, investigation_id, action_id),
+        )
+
+
+async def count_approved_actions_since(since: datetime, approver_ip_hash: str | None = None) -> int:
+    """Approved actions (executed or not) decided since ``since``, all clients or one."""
+    async with get_pool().connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT count(*) FROM actions
+            WHERE status = ANY(%s) AND decided_at >= %s AND (%s::text IS NULL OR approver_ip_hash = %s)
+            """,
+            (list(APPROVED_STATUSES), since, approver_ip_hash, approver_ip_hash),
+        )
+        return int((await cur.fetchone())[0])
+
+
+async def list_investigations_by_status(statuses: list[str]) -> list[dict[str, Any]]:
+    async with get_pool().connection() as conn:
+        cur = conn.cursor(row_factory=dict_row)
+        await cur.execute("SELECT * FROM investigations WHERE status = ANY(%s) ORDER BY created_at", (statuses,))
+        return await cur.fetchall()

@@ -37,6 +37,9 @@ EXCERPT_MAX_LINES = 200
 
 STOPPED_MESSAGE = "Stopped by the user."
 INTERRUPTED_MESSAGE = "The server stopped before the investigation finished."
+# A shutdown leaves these as they are: waiting for CI is resumed at the next startup, and an investigation
+# waiting for approval has no running task.
+RESUMABLE_ON_STARTUP = ("waiting_ci", "awaiting_approval")
 
 # Investigations whose task is being cancelled because the user pressed Stop (as
 # opposed to a server shutdown). Set by request_stop() just before task.cancel().
@@ -75,8 +78,9 @@ async def run_guarded(investigation_id: uuid.UUID, work: Callable[[], Awaitable[
         # Never leave the status on 'running': record why we stopped, then re-raise.
         if investigation_id in _stop_requested:
             await _finish_quietly(investigation_id, "stopped", "stopped", STOPPED_MESSAGE, error=None)
-        else:  # server shutting down
+        elif await _status_quietly(investigation_id) not in RESUMABLE_ON_STARTUP:  # server shutting down
             await _finish_quietly(investigation_id, "interrupted", "interrupted", INTERRUPTED_MESSAGE)
+        # waiting_ci stays as it is: the next startup resumes polling from the last checkpoint
         raise
     except Exception as exc:
         cause = _unwrap(exc)
@@ -188,6 +192,13 @@ async def ingest_run(investigation_id: uuid.UUID,
 
 
 _KEEP_MESSAGE = object()
+
+
+async def _status_quietly(investigation_id: uuid.UUID) -> str | None:
+    try:
+        return ((await repo.get_investigation(investigation_id)) or {}).get("status")
+    except Exception:
+        return None
 
 
 async def _finish_quietly(investigation_id: uuid.UUID, status: str, event_type: str, message: str,

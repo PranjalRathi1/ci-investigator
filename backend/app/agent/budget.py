@@ -6,10 +6,12 @@
 - AFTER every LLM call: the real usage from the response metadata goes into llm_usage (usage_from()).
 - POST /investigations: per-client limits (per hour, per day), today's global total, and at most N
   investigations running at once (admission in app/main.py).
+- The action stage: the diagnosis keeps FIX_STAGE_RESERVE_TOKENS back for the fix (generate_fix, one
+  regeneration, one retry); approving an action is capped per UTC day globally and per client per 24 h.
 """
 
 import hashlib
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 from fastapi import Request
@@ -19,16 +21,20 @@ from app.config import ConfigError, Settings
 
 @dataclass(frozen=True)
 class BudgetLimits:
-    max_tokens_per_investigation: int = 40_000
+    max_tokens_per_investigation: int = 60_000
     max_llm_calls_per_investigation: int = 10
     max_tool_calls_per_investigation: int = 10
     daily_token_limit: int = 500_000
     max_output_tokens_agent_step: int = 500
     max_output_tokens_diagnose: int = 1_200
-    max_output_tokens_summary: int = 250
+    max_output_tokens_summary: int = 600  # the overall summary + the plain "In simple terms" lines
     rate_limit_per_hour: int = 5
     rate_limit_per_day: int = 15
     max_concurrent_investigations: int = 2
+    fix_stage_reserve_tokens: int = 20_000  # the diagnosis may use at most the rest
+    max_output_tokens_fix: int = 800
+    max_actions_per_day: int = 10  # executed (approved) actions per UTC day, all clients together
+    max_actions_per_ip_per_day: int = 3  # per client address, last 24 h
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "BudgetLimits":
@@ -64,6 +70,17 @@ class Prices:
             return cls(*(float(v) for v in raw))
         except ValueError:
             raise ConfigError("OPENAI_PRICE_*_PER_1M must be numbers (USD per 1M tokens).") from None
+
+
+# The fix stage's LLM calls on top of the per-investigation call limit (which bounds the diagnosis):
+# 2 attempts x (1 generation + 1 regeneration) + the final summary.
+FIX_STAGE_MAX_LLM_CALLS = 5
+
+
+def fix_stage_limits(limits: "BudgetLimits") -> "BudgetLimits":
+    """Limits for calls after the diagnosis: the whole token budget (the reserve is theirs) and a few more calls."""
+    return replace(limits, max_llm_calls_per_investigation=limits.max_llm_calls_per_investigation
+                   + FIX_STAGE_MAX_LLM_CALLS)
 
 
 def empty_usage() -> dict[str, Any]:
@@ -152,3 +169,7 @@ RATE_LIMIT_HOUR_MESSAGE = ("Rate limit: at most {n} new investigations per hour 
 RATE_LIMIT_DAY_MESSAGE = "Rate limit: at most {n} new investigations per day from one address. Try again tomorrow."
 DAILY_BUDGET_MESSAGE = "Daily demo budget reached — try again tomorrow."
 BUSY_MESSAGE = "The investigator is busy ({n} investigations running) — try again in a minute."
+ACTIONS_DAY_MESSAGE = ("Action limit: at most {n} approved actions per day (UTC) across all users of this demo. "
+                       "Nothing was executed; try again tomorrow.")
+ACTIONS_IP_MESSAGE = ("Action limit: at most {n} approved actions per day from one address. "
+                      "Nothing was executed; try again tomorrow.")

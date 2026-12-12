@@ -2,8 +2,11 @@
 Also serves the read-only MCP tools at /mcp (bearer token required; see app/mcp_server/server.py),
 which the agent itself calls over HTTP.
 
-POST /investigations: rate limits per client → daily token budget → level-1 cache (instant replay)
-→ in-flight dedupe → concurrency limit → start the graph (app/agent/runner.py).
+POST /investigations: rate limits per client → daily token budget → level-1 cache (instant replay of the
+diagnosis, then a fresh action stage) → in-flight dedupe → concurrency limit → start the graph
+(app/agent/runner.py). POST .../actions/{action_id}/approve|reject answers the graph's approval interrupt;
+POST .../resume continues an interrupted investigation from its last checkpoint. At startup, investigations
+left 'running' become 'interrupted' and those waiting for CI resume polling.
 
 Local (from backend/): python run_dev.py   (uses a SelectorEventLoop on Windows, which async psycopg needs)
 Production (Render):   uvicorn app.main:app --host 0.0.0.0 --port $PORT
@@ -17,13 +20,14 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from app.agent import budget
 from app.agent.cache import CACHE_MAX_AGE_SECONDS, compute_cache_key, replay
 from app.agent.llm import openai_model_name
-from app.agent.runner import open_checkpointer, production_deps, run_investigation
+from app.agent.action_stage import action_id_of
+from app.agent.runner import open_checkpointer, production_deps, resume_investigation, run_investigation
 from app.agent.tracing import init_tracing, shutdown_tracing
 from app.agent.version import AGENT_VERSION
 from app.config import frontend_origins, get_settings, mcp_internal_token
@@ -41,15 +45,43 @@ STREAM_CLOSE_STATUSES = {"completed", "failed", "stopped", "interrupted"}
 # Cancel answers 409 for these: there is nothing left to stop.
 FINISHED_STATUSES = {"completed", "failed", "interrupted"}
 CANCEL_WAIT_SECONDS = 10.0
+SETTLE_WAIT_SECONDS = 10.0  # an approval waits this long for the graph to finish pausing
+RESTART_MESSAGE = "The server restarted during the investigation. Resume continues from the last checkpoint."
 PRIVATE_COLUMNS = {"client_ip_hash", "cache_key"}  # never sent to the browser
 POLL_SECONDS = 1.0
 PING_SECONDS = 15
 
-# Running investigation tasks, keyed by investigation id. Holding the reference stops the
-# event loop from garbage-collecting a task while it runs. Also the concurrency count.
+# Running graph tasks, keyed by investigation id. Holding the reference stops the event loop from
+# garbage-collecting a task while it runs. Tasks named "investigation-…" (a diagnosis, or a resume of one)
+# count against MAX_CONCURRENT_INVESTIGATIONS; "action-…" tasks (after an approval, CI polling) do not.
 _tasks: dict[uuid.UUID, asyncio.Task] = {}
 # Serializes "is it cached / already running / is there room" with the insert that follows.
 _admission_lock = asyncio.Lock()
+# Serializes approval decisions (pending check, action caps, the decision itself).
+_action_lock = asyncio.Lock()
+
+
+def _start(investigation_id: uuid.UUID, coro, kind: str) -> asyncio.Task:
+    task = asyncio.create_task(coro, name=f"{kind}-{investigation_id}")
+    _tasks[investigation_id] = task
+    task.add_done_callback(lambda t, k=investigation_id: _tasks.pop(k) if _tasks.get(k) is t else None)
+    return task
+
+
+def _active_investigations() -> int:
+    return sum(not t.done() and t.get_name().startswith("investigation-") for t in _tasks.values())
+
+
+async def recover_on_startup(app: FastAPI) -> None:
+    """'running'/'queued' left by a dead process → 'interrupted' (the UI offers Resume); 'waiting_ci' →
+    resume polling from the last checkpoint; 'awaiting_approval' needs nothing: it waits for the user."""
+    for inv in await repo.list_investigations_by_status(["queued", "running"]):
+        await repo.append_event(inv["id"], "interrupted", {"message": RESTART_MESSAGE})
+        await repo.set_status(inv["id"], "interrupted", error=RESTART_MESSAGE)
+    for inv in await repo.list_investigations_by_status(["waiting_ci"]):
+        if inv["id"] not in _tasks:
+            _start(inv["id"], resume_investigation(inv["id"], app.state.deps_provider, app.state.checkpointer),
+                   "action")
 
 
 @asynccontextmanager
@@ -65,6 +97,7 @@ async def lifespan(app: FastAPI):
         await apply_schema()
         app.state.checkpointer, checkpoint_pool = await open_checkpointer(settings.database_url.get_secret_value())
         async with mcp_server.session_manager.run():
+            await recover_on_startup(app)
             yield
     finally:
         tasks = list(_tasks.values())
@@ -138,28 +171,28 @@ async def create_investigation(body: CreateInvestigation, request: Request, resp
     async with _admission_lock:
         if cache_key:
             cached = await repo.get_investigation_cache(cache_key, CACHE_MAX_AGE_SECONDS)
-            if cached:  # replay: zero LLM calls
+            if cached:  # replay the diagnosis (zero LLM calls); the action stage runs fresh
                 inv = await repo.create_investigation(run_url, owner, repo_name, run_id, mode, cache_key=cache_key,
                                                       client_ip_hash=client,
                                                       cached_from=cached["investigation_id"])
                 await replay(inv["id"], cached["investigation_id"], cached["created_at"])
-                return {"id": inv["id"], "mode": mode, "status": "completed", "cache_hit": True}
+                await repo.set_status(inv["id"], "running")
+                _start(inv["id"], run_investigation(inv["id"], request.app.state.deps_provider,
+                                                    request.app.state.checkpointer, cached=cached), "investigation")
+                return {"id": inv["id"], "mode": mode, "status": "running", "cache_hit": True}
             running = await repo.find_inflight(cache_key)
             if running:  # the same question is being answered right now: join it
                 response.status_code = 200
                 inv = await repo.get_investigation(running)
                 return {"id": running, "mode": inv["mode"], "status": inv["status"], "deduplicated": True}
         # 4. concurrency
-        active = sum(not task.done() for task in _tasks.values())
+        active = _active_investigations()
         if active >= limits.max_concurrent_investigations:
             raise HTTPException(429, budget.BUSY_MESSAGE.format(n=active))
         inv = await repo.create_investigation(run_url, owner, repo_name, run_id, mode, cache_key=cache_key,
                                               client_ip_hash=client)
-        task = asyncio.create_task(
-            run_investigation(inv["id"], request.app.state.deps_provider, request.app.state.checkpointer),
-            name=f"investigation-{inv['id']}")
-        _tasks[inv["id"]] = task
-        task.add_done_callback(lambda _t, k=inv["id"]: _tasks.pop(k, None))
+        _start(inv["id"], run_investigation(inv["id"], request.app.state.deps_provider,
+                                            request.app.state.checkpointer), "investigation")
     return {"id": inv["id"], "mode": inv["mode"], "status": inv["status"], "cache_hit": False}
 
 
@@ -203,6 +236,87 @@ async def cancel_investigation(investigation_id: uuid.UUID) -> dict:
 def _already_finished(status: str) -> HTTPException:
     return HTTPException(status_code=409,
                          detail=f"This investigation has already finished (status: {status}); there is nothing to stop.")
+
+
+class RejectBody(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
+STALE_ACTION = "This action is no longer pending or no longer matches what was proposed (stale or changed). Reload the page."
+
+
+@app.post("/investigations/{investigation_id}/actions/{action_id}/approve")
+async def approve_action(investigation_id: uuid.UUID, action_id: str, request: Request) -> dict:
+    """Approve the pending action: the graph resumes and executes it. 409 if it is stale or changed,
+    429 over the action caps."""
+    return await _decide(investigation_id, action_id, "approve", request)
+
+
+@app.post("/investigations/{investigation_id}/actions/{action_id}/reject")
+async def reject_action(investigation_id: uuid.UUID, action_id: str, request: Request,
+                        body: RejectBody | None = None) -> dict:
+    """Reject the pending action: nothing is executed; the investigation completes ('rejected by user')."""
+    return await _decide(investigation_id, action_id, "reject", request, (body.reason or "").strip() if body else None)
+
+
+async def _decide(investigation_id: uuid.UUID, action_id: str, decision: str, request: Request,
+                  reason: str | None = None) -> dict:
+    async with _action_lock:
+        inv = await repo.get_investigation(investigation_id)
+        if inv is None:
+            raise HTTPException(404, "Investigation not found.")
+        if inv["mode"] != "actionable":
+            raise HTTPException(409, "Actions are disabled for this repository.")
+        task = _tasks.get(investigation_id)
+        if task is not None and not task.done():  # the graph is still pausing at the approval
+            await asyncio.wait({task}, timeout=SETTLE_WAIT_SECONDS)
+            if not task.done():
+                raise HTTPException(409, "The investigation is busy; try again in a moment.")
+        inv = await repo.get_investigation(investigation_id)
+        action = await repo.get_action(investigation_id, action_id)
+        if action is None or action["status"] != "pending" or inv["status"] != "awaiting_approval" \
+                or action_id_of(action["kind"], action["payload"]) != action_id:
+            raise HTTPException(409, STALE_ACTION)
+        client = budget.ip_hash(budget.client_ip(request))
+        if decision == "approve":
+            limits = budget.BudgetLimits.from_settings(request.app.state.settings)
+            now = datetime.now(UTC)
+            midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            if await repo.count_approved_actions_since(midnight) >= limits.max_actions_per_day:
+                raise HTTPException(429, budget.ACTIONS_DAY_MESSAGE.format(n=limits.max_actions_per_day))
+            if await repo.count_approved_actions_since(now - timedelta(days=1), client) >= \
+                    limits.max_actions_per_ip_per_day:
+                raise HTTPException(429, budget.ACTIONS_IP_MESSAGE.format(n=limits.max_actions_per_ip_per_day))
+        decided = await repo.decide_action(investigation_id, action_id,
+                                           "approved" if decision == "approve" else "rejected", client)
+        if decided is None:
+            raise HTTPException(409, STALE_ACTION)
+        await repo.set_status(investigation_id, "running")
+        answer = {"decision": decision, "action_id": action_id, "reason": reason or None}
+        _start(investigation_id, resume_investigation(investigation_id, request.app.state.deps_provider,
+                                                      request.app.state.checkpointer, answer), "action")
+    return {"id": investigation_id, "action_id": action_id,
+            "status": "approved" if decision == "approve" else "rejected"}
+
+
+@app.post("/investigations/{investigation_id}/resume")
+async def resume(investigation_id: uuid.UUID, request: Request) -> dict:
+    """Continue an interrupted investigation from its last LangGraph checkpoint."""
+    async with _admission_lock:
+        inv = await repo.get_investigation(investigation_id)
+        if inv is None:
+            raise HTTPException(404, "Investigation not found.")
+        if inv["status"] != "interrupted":
+            raise HTTPException(409, f"Only an interrupted investigation can be resumed (status: {inv['status']}).")
+        limits = budget.BudgetLimits.from_settings(request.app.state.settings)
+        active = _active_investigations()
+        if active >= limits.max_concurrent_investigations:
+            raise HTTPException(429, budget.BUSY_MESSAGE.format(n=active))
+        await repo.append_event(investigation_id, "resumed", {"message": "Resumed from the last checkpoint."})
+        await repo.set_status(investigation_id, "running")
+        _start(investigation_id, resume_investigation(investigation_id, request.app.state.deps_provider,
+                                                      request.app.state.checkpointer), "investigation")
+    return {"id": investigation_id, "status": "running"}
 
 
 @app.get("/investigations/{investigation_id}/events")

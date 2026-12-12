@@ -20,6 +20,7 @@ from app.rules.evidence import (
     classify_change,
     compare_versions,
     decide,
+    gather_facts,
     import_statements,
     imports_from_code,
 )
@@ -569,11 +570,11 @@ def test_file_versions_are_read_whole_through_the_tool_cache():
     async def scenario():
         f = SubjectFacts(subject=subject())
         source = EvidenceSource(OWNER, REPO, [], fetch)
-        out = [await compare_versions(source, f, "shop/n.py", base, head) for head in (doc, late, huge, missing)]
-        out.append(await compare_versions(source, f, "shop/n.py", base, doc, status="added"))
+        out = [await compare_versions(source, "shop/n.py", base, head) for head in (doc, late, huge, missing)]
+        out.append(await compare_versions(source, "shop/n.py", base, doc, status="added"))
+        source.attribute(f, 0)
         first = list(hits)
-        again = await compare_versions(EvidenceSource(OWNER, REPO, [], fetch), SubjectFacts(subject=subject()),
-                                       "shop/n.py", base, doc)
+        again = await compare_versions(EvidenceSource(OWNER, REPO, [], fetch), "shop/n.py", base, doc)
         return out, f.fetched_by_verifier, first, again
 
     out, fetched, first, again = run(scenario())
@@ -583,6 +584,45 @@ def test_file_versions_are_read_whole_through_the_tool_cache():
     assert fetched == ["get_file_snippet"] * 8  # base x2 pages (read once), doc x2, late x2, huge, missing
     assert not any(first)
     assert again == NEUTRAL and all(hits[len(first):]) and len(hits) == len(first) + 4  # from the tool cache
+
+
+def test_parallel_fetches_give_the_sequential_results_and_order():
+    """The gate's fetches run up to 4 at a time; with random delays the facts, the finding and the order of
+    the fetches (which is the order of the verifier events) equal a strictly sequential run."""
+    import random
+
+    sha = "18" * 20
+    subject = {"id": DEMO_CART, "kind": "test", "job_id": 3181, "job_name": "test (3.13)", "step_name": "Run tests"}
+    job = {"job_id": 3181, "failed_before_tests": False, "tests_ran": True, "excerpt_lines": []}
+    proposal = TestDiagnosis.model_validate(demo_diagnosis()[0])
+
+    async def judge(max_concurrent: int, seed: int):
+        fake, rng = demo_history_github(), random.Random(seed)
+        in_flight, peak = 0, 0
+
+        async def fetch(tool: str, args: dict) -> dict | None:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(rng.random() / 200)
+            text, is_error, _ = await cached_run_tool(tool, args, lambda: fake, LogCache(), None)
+            in_flight -= 1
+            return None if is_error else json.loads(text)
+
+        source = EvidenceSource(OWNER, REPO, [], fetch, max_concurrent=max_concurrent)
+        facts = await gather_facts(subject, job, {"head_sha": sha}, proposal, source, 318)
+        finding = decide(facts, proposal, owner=OWNER, repo=REPO, head_sha=sha)
+        return facts.verifier_calls, facts.changes, finding.model_dump(), peak
+
+    sequential = run(judge(1, 0))
+    assert sequential[3] == 1
+    for seed in range(3):
+        parallel = run(judge(4, seed))
+        assert parallel[:3] == sequential[:3]
+        assert 1 < parallel[3] <= 4
+    calls = [tool for tool, _ in sequential[0]]
+    assert calls[:3] == ["get_test_history", "compare_commits", "get_log_excerpt"]
+    assert sequential[2]["classification"] == "regression" and sequential[2]["confidence"] == "high"
 
 
 # ---------------------------------------------------------------- end to end through the graph

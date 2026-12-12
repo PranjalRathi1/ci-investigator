@@ -23,7 +23,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agent.budget import BudgetLimits
 from app.agent.graph import AgentDeps
-from app.agent.runner import run_investigation
+from app.agent.runner import resume_investigation, run_investigation
 from app.mcp_server.log_cache import LogCache
 from app.mcp_server.server import create_mcp_server, mount_mcp
 from app.mcp_server.tool_cache import MemoryToolCache
@@ -68,7 +68,16 @@ def run18_github() -> FakeGitHub:
     fake.files[("shop/cart.py", SHA2)] = CART_FILE_GREEN  # the gate compares the two versions
     fake.files[("tests/test_notifications.py", SHA3)] = TEST_NOTIFY_FILE
     fake.files[("shop/notifications.py", SHA3)] = NOTIFY_FILE
+    fake.branches["main"] = SHA3
     return fake
+
+
+def run18_fix() -> dict:
+    """A valid fix for run #18's regression (shop/cart.py at the branch head)."""
+    return {"edits": [{"path": "shop/cart.py", "old_snippet": "        return round(sum(self.items) - 1)\n",
+                       "new_snippet": "        return sum(self.items)\n"}],
+            "rationale": "The total subtracts 1 and rounds since the last commit; restore the plain sum.",
+            "risk_notes": "Only Cart.total changes."}
 
 
 def setup_failure_github() -> FakeGitHub:
@@ -197,7 +206,15 @@ def demo_history_github() -> FakeGitHub:
             fake.add_compare(demo_sha(1), sha, [(sha, f"Commit of run #{number}")],
                              [{"filename": f, "status": "modified", "additions": 1, "deletions": 1, "patch": ""}
                               for f in so_far])
+    fake.branches["main"] = demo_sha(DEMO_RUNS[-1][0])
     return fake
+
+
+def demo_fix(old: str = '.quantize(Decimal("0.01"))', new: str = '.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)') -> dict:
+    """The fix for the demo's regression: restore ROUND_HALF_UP in shop/pricing.py."""
+    return {"edits": [{"path": "shop/pricing.py", "old_snippet": old, "new_snippet": new}],
+            "rationale": "calculate_tax lost rounding=ROUND_HALF_UP, so 2.925 rounds to 2.92; restore it.",
+            "risk_notes": "Only tax rounding in calculate_tax changes; other prices are unaffected."}
 
 
 def demo_agent_steps() -> list:
@@ -263,6 +280,7 @@ class Harness:
         self.tool_cache = MemoryToolCache()
         self.log_cache = LogCache()
         self.checkpointer = InMemorySaver()
+        self.polls: list[float] = []  # CI poll waits (not slept)
         self._new_server()
 
     def _new_server(self) -> None:
@@ -279,7 +297,11 @@ class Harness:
             yield AgentDeps(model_factory=self.script.factory, model_name="fake-model", tools=tools,
                             github_factory=lambda: self.fake, verifier_github=lambda: self.fake,
                             log_cache=self.log_cache, tool_cache=self.tool_cache, limits=self.limits,
-                            report_delta_seconds=0.0, retry_sleep=_no_sleep)
+                            report_delta_seconds=0.0, retry_sleep=_no_sleep, write_github=lambda: self.fake,
+                            poll_sleep=self._poll_sleep)
+
+    async def _poll_sleep(self, seconds: float) -> None:
+        self.polls.append(seconds)
 
     @asynccontextmanager
     async def serving(self):
@@ -287,12 +309,24 @@ class Harness:
         async with self.server.session_manager.run():
             yield
 
-    async def investigate(self, store, run_url: str = RUN_URL, cache_key: str | None = None) -> uuid.UUID:
-        """Create an investigation in ``store`` and run it to the end (the server must be serving)."""
+    async def investigate(self, store, run_url: str = RUN_URL, cache_key: str | None = None,
+                          mode: str = "read_only") -> uuid.UUID:
+        """Create an investigation in ``store`` and run it until it ends or pauses for approval (the server
+        must be serving)."""
         inv = await store.create_investigation(run_url, OWNER, REPO, int(run_url.rstrip("/").split("/")[-1]),
-                                               "read_only", cache_key=cache_key)
+                                               mode, cache_key=cache_key)
         await run_investigation(inv["id"], self.provider, self.checkpointer)
         return inv["id"]
+
+    async def answer(self, store, investigation_id: uuid.UUID, decision: str = "approve") -> dict:
+        """Approve or reject the pending action (as the API does: mark it decided, then resume the thread)."""
+        (pending,) = [a for a in store.actions.values()
+                      if a["investigation_id"] == investigation_id and a["status"] == "pending"]
+        await store.decide_action(investigation_id, pending["action_id"],
+                                  "approved" if decision == "approve" else "rejected", "test-ip")
+        await resume_investigation(investigation_id, self.provider, self.checkpointer,
+                                   {"decision": decision, "action_id": pending["action_id"], "reason": None})
+        return pending
 
 
 async def _no_sleep(_seconds: float) -> None:

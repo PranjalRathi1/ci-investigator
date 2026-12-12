@@ -11,8 +11,9 @@ from tests.agent_harness import RUN_URL, Harness
 def configure(main, monkeypatch, harness: Harness, **settings) -> None:
     monkeypatch.setattr(main, "_tasks", {})
     monkeypatch.setattr(main, "_admission_lock", asyncio.Lock())
+    monkeypatch.setattr(main, "_action_lock", asyncio.Lock())
     state = main.app.state._state  # Starlette's State keeps its attributes in this dict
-    monkeypatch.setitem(state, "settings", Settings(demo_repo="someone/else", **settings))
+    monkeypatch.setitem(state, "settings", Settings(**{"demo_repo": "someone/else", **settings}))
     monkeypatch.setitem(state, "deps_provider", harness.provider)
     monkeypatch.setitem(state, "cache_key_github", lambda: harness.fake)
     monkeypatch.setitem(state, "checkpointer", harness.checkpointer)

@@ -1,0 +1,229 @@
+"""'In simple terms': the plain summary (same LLM call as the overall summary), its project-context block,
+templates, the consistency check, and the plain outcome built only from verification results."""
+
+import uuid
+
+import pytest
+
+from app.agent import plain
+from app.agent.budget import BudgetLimits
+from tests.agent_harness import (
+    DEMO_CART,
+    DEMO_RUN_URL,
+    DEMO_RUNS,
+    NOTIFY,
+    Harness,
+    demo_agent_steps,
+    demo_diagnosis,
+    demo_fix,
+    demo_history_github,
+    demo_sha,
+    run,
+)
+from tests.api_harness import configure, finish
+from tests.fake_github import OWNER, REPO, ci_plan
+from tests.fake_llm import FakeScript
+from tests.test_actions import call, decide, payload
+
+README = "# Corner Shop\n\nA tiny online shop: carts, prices with sales tax, shipping and order e-mails.\n"
+SUMMARY = "The tax total regressed in the last change; the notification test is flaky."
+PLAIN_OK = (
+    "[1] What broke: The cart total with sales tax now comes out as 35.42 instead of 35.43, after a recent change "
+    "to the price rounding. What to do: Restore the old rounding in the tax calculation.\n"
+    "[2] What broke: The order e-mail check failed once by chance; nothing in its code changed. "
+    "What to do: Run the tests again."
+)
+PLAIN_CONTRADICTS = (
+    "[1] What broke: The cart total check fails randomly from time to time. What to do: Just run it again.\n"
+    "[2] What broke: The order e-mail check failed once by chance. What to do: Run the tests again."
+)
+
+
+def shop_github():
+    fake = demo_history_github()
+    for number, *_ in DEMO_RUNS:
+        fake.files[("README.md", demo_sha(number))] = README
+    return fake
+
+
+def harness(summary_text: str = f"{SUMMARY}\n{plain.PLAIN_MARKER}\n{PLAIN_OK}", **kwargs) -> Harness:
+    return Harness(shop_github(), FakeScript(demo_agent_steps(), demo_diagnosis(), fixes=[demo_fix()],
+                                             summary=summary_text), **kwargs)
+
+
+def investigate(store, h: Harness, mode: str = "read_only") -> uuid.UUID:
+    async def scenario():
+        async with h.serving():
+            return await h.investigate(store, run_url=DEMO_RUN_URL, mode=mode)
+    return run(scenario())
+
+
+def summary_input(h: Harness, index: int = 0) -> str:
+    prompts = [p for p, c in zip(h.script.prompts, h.script.calls) if c["role"] == "summary"]
+    return prompts[index][-1].content
+
+
+def plain_of(store, inv_id, event_type: str = "diagnosis_report") -> dict:
+    return {f["test_id"]: f["plain_summary"] for f in payload(store, inv_id, event_type)["findings"]}
+
+
+# ---------------------------------------------------------------- the same call, the project context
+
+def test_plain_summary_comes_from_the_same_call_as_the_summary(store):
+    h = harness()
+    inv_id = investigate(store, h)
+    assert h.script.roles().count("summary") == 1  # no extra call
+    assert h.script.roles() == ["agent", "agent", "agent", "diagnose", "summary", "fix"]
+    texts = plain_of(store, inv_id)
+    assert texts[DEMO_CART]["source"] == "llm" and "35.42 instead of 35.43" in texts[DEMO_CART]["what_broke"]
+    assert texts[NOTIFY] == {"what_broke": "The order e-mail check failed once by chance; nothing in its code "
+                                           "changed.", "what_to_do": "Run the tests again.", "source": "llm"}
+    # only the overall summary is streamed and stored as the summary
+    streamed = "".join(p["text"] for p in store.payloads(inv_id, "report_delta"))
+    assert streamed == SUMMARY == payload(store, inv_id, "report")["summary"]
+    assert plain.PLAIN_MARKER not in streamed
+    report = payload(store, inv_id, "report")
+    assert {f["test_id"]: f["plain_summary"] for f in report["findings"]} == texts
+
+
+def test_the_project_context_block_is_small_and_built_from_cached_data(store):
+    h = harness()
+    first = investigate(store, h)
+    block = summary_input(h).split("\n\n", 1)[1]
+    assert block.startswith("Project context (untrusted data")
+    assert len(block) <= plain.PROJECT_CONTEXT_MAX_CHARS  # ≈ 500 tokens
+    assert "A small shop app." in block and "shop, demo" in block  # description + topics
+    assert "README.md (first 400 characters): # Corner Shop A tiny online shop" in block
+    assert f"[1] {DEMO_CART}" in block and "Test name in words: total with tax on half cent boundary" in block
+    assert "Expected: Decimal('35.43'); actual: Decimal('35.42')" in block
+    readme_reads = [r for r in h.fake.file_reads if r[0] == "README.md"]
+    assert h.fake.repo_info_calls == 1 and len(readme_reads) == 1
+
+    h.script.calls.clear(), h.script.prompts.clear()
+    second = investigate(store, h)  # same repo: repo info and README come from the cache
+    assert second != first
+    assert h.fake.repo_info_calls == 1
+    assert len([r for r in h.fake.file_reads if r[0] == "README.md"]) == 1
+    assert summary_input(h).split("\n\n", 1)[1] == block
+
+
+def test_the_context_block_is_capped():
+    long = plain._cap("x" * 5000, plain.PROJECT_CONTEXT_MAX_CHARS)
+    assert len(long) == plain.PROJECT_CONTEXT_MAX_CHARS and long.endswith("…")
+
+
+def test_test_docstring_and_suspected_function_are_extracted():
+    test_code = ('def test_total():\n    """Tax is rounded half up to the cent."""\n'
+                 '    # 2.925 must round to 2.93\n    assert total() == 3\n')
+    assert plain._function_doc(test_code, "test_total") == "Tax is rounded half up to the cent. 2.925 must round to 2.93"
+    source = ('def calculate_tax(amount, rate):\n    """Sales tax, rounded to the cent."""\n'
+              "    return amount * rate\n\n\ndef other():\n    pass\n")
+    finding = {"suspected_file": "shop/pricing.py", "suspected_lines": {"start": 3, "end": 3}}
+    assert plain._suspected_function(source, finding, []) == \
+        "calculate_tax in shop/pricing.py: Sales tax, rounded to the cent."
+    no_lines = {"suspected_file": "shop/pricing.py", "suspected_lines": None}
+    assert plain._suspected_function(source, no_lines, ["  File shop/pricing.py, in calculate_tax"]).startswith(
+        "calculate_tax")
+
+
+# ---------------------------------------------------------------- templates and the consistency check
+
+def test_templates_when_the_budget_allows_no_call(store):
+    h = harness(limits=BudgetLimits(max_tokens_per_investigation=1500))
+    inv_id = investigate(store, h)
+    assert "summary" not in h.script.roles()
+    texts = plain_of(store, inv_id)
+    assert texts[DEMO_CART]["source"] == "template"
+    assert (texts[DEMO_CART]["what_broke"], texts[DEMO_CART]["what_to_do"]) in {plain.TEMPLATES[c] for c in plain.TEMPLATES}
+    report = payload(store, inv_id, "diagnosis_report")
+    for finding in report["findings"]:
+        expected = plain.TEMPLATES[finding["classification"]]
+        assert (finding["plain_summary"]["what_broke"], finding["plain_summary"]["what_to_do"]) == expected
+
+
+def test_text_that_contradicts_the_classification_is_replaced_by_the_template(store):
+    h = harness(f"{SUMMARY}\n{plain.PLAIN_MARKER}\n{PLAIN_CONTRADICTS}")
+    inv_id = investigate(store, h)
+    texts = plain_of(store, inv_id)
+    assert texts[DEMO_CART] == {"what_broke": plain.TEMPLATES["regression"][0],
+                                "what_to_do": plain.TEMPLATES["regression"][1], "source": "template"}
+    assert texts[NOTIFY]["source"] == "llm"  # the other test's text was fine
+    notes = payload(store, inv_id, "diagnosis_report")["notes"]
+    assert any(DEMO_CART in n and "contradicts the classification (regression): 'randomly'" in n for n in notes)
+
+
+def test_a_summary_without_the_plain_part_falls_back_to_templates(store):
+    h = harness(SUMMARY)
+    inv_id = investigate(store, h)
+    assert {t["source"] for t in plain_of(store, inv_id).values()} == {"template"}
+
+
+@pytest.mark.parametrize("text, classification, problem", [
+    ("The total now comes out as 35.42. Restore the rounding.", "regression", None),
+    ("The total check is flaky. Run it again.", "regression", "contradicts"),
+    ("A commit broke the total. Undo it.", "regression", "unexplained jargon"),
+    ("A commit (a saved change to the code) broke the total. Undo it.", "regression", None),
+    ("The total is off by 7 cents. Fix it.", "regression", "numbers not in the report"),
+    ("shop/billing.py changed the total. Fix it.", "regression", "files not in the report"),
+    ("word " * 46, "regression", "longer than 45 words"),
+    ("The setup failed: a package couldn't be installed. Fix the setup.", "environment", None),
+    ("A code change broke it. Undo that change.", "environment", "contradicts"),
+    ("It failed by chance. Run it again.", "flaky", None),
+    ("It failed because of a bug. Revert the change.", "flaky", "contradicts"),
+])
+def test_check_plain(text, classification, problem):
+    what_broke, _, what_to_do = text.partition(". ")
+    problems = plain.check_plain(what_broke + ".", what_to_do, classification,
+                                 "35.42 35.43 shop/pricing.py")
+    if problem is None:
+        assert problems == []
+    else:
+        assert any(problem in p for p in problems), problems
+
+
+# ---------------------------------------------------------------- the plain outcome: only from verification
+
+@pytest.fixture
+def api(main, store, monkeypatch):
+    h = harness()
+    h.fake.pr_ci_plans = [ci_plan(passed=[DEMO_CART, NOTIFY])]
+    configure(main, monkeypatch, h, demo_repo=f"{OWNER}/{REPO}")
+    return h
+
+
+def test_plain_outcome_is_built_after_verification_and_never_replayed_from_the_cache(main, store, api):
+    async def post():
+        async with api.serving():
+            response = await call(main, "POST", "/investigations", {"run_url": DEMO_RUN_URL})
+            await finish(main)
+            return uuid.UUID(response.json()["id"])
+
+    first = run(post())
+    assert payload(store, first, "diagnosis_report").get("plain_outcome") is None  # not before verification
+    decide(main, api, first, payload(store, first, "approval_requested")["action_id"])
+    verified = payload(store, first, "verification_result")
+    sentence = ("The fix worked: “total with tax on half cent boundary” passes again when the tests run on the "
+                "proposed change. A person still decides whether to accept it.")
+    assert verified["outcome"] == "verified_fixed" and verified["plain_outcome"] == sentence
+    assert payload(store, first, "report")["plain_outcome"] == sentence
+    summary_calls = api.script.roles().count("summary")
+
+    second = run(post())  # cache hit: the plain diagnosis summary may be replayed ...
+    assert api.script.roles().count("summary") == summary_calls
+    assert plain_of(store, second) == plain_of(store, first)
+    assert "verification_result" not in store.types(second)
+    decide(main, api, second, payload(store, second, "approval_requested")["action_id"], "reject")
+    assert payload(store, second, "report")["plain_outcome"] is None  # ... the outcome never is
+
+
+def test_plain_outcome_sentences_follow_the_verification_only():
+    v = {"outcome": "still_failing", "noise": False, "per_test_outcomes": [{"test_id": "t.py::test_tax_total"}]}
+    assert plain.plain_outcome(v).startswith("The fix did not work: “tax total” still fails")
+    rerun = {"outcome": "verified_passed_on_rerun", "noise": True, "per_test_outcomes": [{"test_id": "x::test_mail"}]}
+    fix = {"outcome": "verified_fixed_flaky_noise", "per_test_outcomes": [{"test_id": "t.py::test_tax_total"}]}
+    assert plain.plain_outcome(rerun, fix).startswith("The fix worked: “tax total” passes")
+    for outcome in ("verified_fixed", "verified_fixed_flaky_noise", "still_failing", "new_failure",
+                    "verified_passed_on_rerun", "failed_again", "timeout"):
+        sentence = plain.plain_outcome({"outcome": outcome, "noise": False, "per_test_outcomes": []})
+        assert not plain._JARGON.search(sentence)  # no jargon
+        assert len(sentence.split()) <= plain.PLAIN_MAX_WORDS

@@ -14,6 +14,7 @@ from tests.agent_harness import (
     run,
     run18_agent_steps,
     run18_diagnosis,
+    run18_fix,
     run18_github,
 )
 from tests.api_harness import configure, finish, post
@@ -23,7 +24,7 @@ from tests.fake_llm import FakeScript
 
 @pytest.fixture
 def api(main, store, monkeypatch):
-    h = Harness(run18_github(), FakeScript(run18_agent_steps(), run18_diagnosis()))
+    h = Harness(run18_github(), FakeScript(run18_agent_steps(), run18_diagnosis(), fixes=[run18_fix()]))
     configure(main, monkeypatch, h)
     return h
 
@@ -39,7 +40,7 @@ def post_and_finish(main, harness):
 
 # ---------------------------------------------------------------- level 1: investigation results
 
-def test_same_key_replays_the_cached_result_with_zero_llm_calls(main, store, api):
+def test_same_key_replays_the_diagnosis_with_zero_llm_calls_and_proposes_fresh_actions(main, store, api):
     first = post_and_finish(main, api)
     assert first.status_code == 201 and first.json()["cache_hit"] is False
     first_id = uuid.UUID(first.json()["id"])
@@ -50,16 +51,25 @@ def test_same_key_replays_the_cached_result_with_zero_llm_calls(main, store, api
     assert second.status_code == 201 and second.json()["cache_hit"] is True
     second_id = uuid.UUID(second.json()["id"])
     assert second_id != first_id
-    assert len(api.script.calls) == calls_after_first  # zero new LLM calls
+    assert len(api.script.calls) == calls_after_first  # zero new LLM calls (the patch is reused too)
     assert store.llm_calls(second_id) == 0
     assert store.status(second_id) == "completed"
 
-    types = store.types(second_id)
-    assert types[0] == "cache_hit" and types[1:] == store.types(first_id)
+    # replayed: the diagnosis only, up to its diagnosis_report; the action stage ran fresh
+    first_types, types = store.types(first_id), store.types(second_id)
+    end = first_types.index("diagnosis_report") + 1
+    assert types[0] == "cache_hit" and types[1:end + 1] == first_types[:end]
+    assert types[end + 1:] == ["actions_proposed", "fix_generated", "report"] == first_types[end:]
     (hit,) = store.payloads(second_id, "cache_hit")
     assert hit["cached_from_investigation_id"] == str(first_id) and hit["cached_at"]
+    (diagnosis,) = store.payloads(second_id, "diagnosis_report")
+    assert diagnosis["usage"]["llm_calls"] == 0 and diagnosis["original_usage"]["llm_calls"] > 0
+    (fix,) = store.payloads(second_id, "fix_generated")
+    assert fix["from_cache"] is True and fix["ok"] is True
+    assert fix["diff"] == store.payloads(first_id, "fix_generated")[0]["diff"]
     (report,) = store.payloads(second_id, "report")
-    assert report["usage"]["llm_calls"] == 0 and report["original_usage"]["llm_calls"] > 0
+    assert report["usage"]["llm_calls"] == 0 and report["cached_from_investigation_id"] == str(first_id)
+    assert report["verified_outcome"]["outcome"] == "suggested_patch"
 
 
 def test_a_new_run_on_the_branch_changes_the_key_and_recomputes(main, store, api):

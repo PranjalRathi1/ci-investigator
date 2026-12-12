@@ -17,6 +17,7 @@ from tests.agent_harness import (
     run,
     run18_agent_steps,
     run18_diagnosis,
+    run18_fix,
     run18_github,
 )
 from tests.fake_github import OWNER, REPO
@@ -33,7 +34,7 @@ def investigate(store, harness):
 
 
 def test_event_order_from_ingest_to_report(store):
-    h = Harness(run18_github(), FakeScript(run18_agent_steps(), run18_diagnosis()))
+    h = Harness(run18_github(), FakeScript(run18_agent_steps(), run18_diagnosis(), fixes=[run18_fix()]))
     inv_id = investigate(store, h)
     types = store.types(inv_id)
     assert store.status(inv_id) == "completed"
@@ -48,15 +49,18 @@ def test_event_order_from_ingest_to_report(store):
     assert [t for t in gate if t != "tool_result"] == ["evidence_check", "evidence_check"]  # one per test,
     assert gate[0] == "tool_result"  # each after the verifier's own fetches for it
     tail = after_diagnosis[last_check + 1:]
-    assert tail[-1] == "report" and set(tail[:-1]) == {"report_delta"}
+    end = tail.index("diagnosis_report")
+    assert set(tail[:end]) == {"report_delta"}
+    # read-only repo with a regression: a suggested patch, never an approval
+    assert tail[end:] == ["diagnosis_report", "actions_proposed", "fix_generated", "report"]
     streamed = "".join(p["text"] for p in store.payloads(inv_id, "report_delta"))
     assert streamed == store.payloads(inv_id, "report")[0]["summary"] == h.script.summary
     # usage in the report = what was recorded in llm_usage
     usage = store.payloads(inv_id, "report")[0]["usage"]
-    assert usage["llm_calls"] == len(store.usage) == 6
+    assert usage["llm_calls"] == len(store.usage) == 7
     assert usage["input_tokens"] == sum(u["input_tokens"] for u in store.usage)
     assert usage["cached_input_tokens"] > 0
-    assert {u["node"] for u in store.usage} == {"agent", "diagnose", "summary"}
+    assert {u["node"] for u in store.usage} == {"agent", "diagnose", "summary", "fix"}
 
 
 def test_tool_events_are_short_and_reasoning_is_never_streamed(store):
@@ -84,7 +88,7 @@ def test_model_context_is_small_and_the_prefix_is_stable(store):
     for inv_id in (first, second):
         assert str(inv_id) not in SYSTEM_PROMPT
     assert [c["max_tokens"] for c in h.script.calls[:5]] == [500, 500, 500, 500, 1200]
-    assert h.script.calls[5]["max_tokens"] == 250
+    assert h.script.calls[5]["max_tokens"] == 600
 
 
 def test_tool_errors_go_back_to_the_model_and_the_graph_continues(store):

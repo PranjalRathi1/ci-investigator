@@ -28,6 +28,7 @@ from app.github.models import (
     PullRequest,
     RateLimit,
     Ref,
+    RepoInfo,
     WorkflowRun,
 )
 
@@ -354,6 +355,24 @@ class GitHubClient:
         except UnicodeDecodeError:
             raise GitHubError(f"{path} at {ref} is not UTF-8 text") from None
         return FileContent(path=data["path"], ref=ref, sha=data["sha"], text=text)
+
+    async def get_branch_head(self, owner: str, repo: str, branch: str) -> str:
+        """The commit sha a branch points at now (read token)."""
+        path = f"{_repo_path(owner, repo)}/git/ref/heads/{quote(branch, safe='/')}"
+        return (await self._request("GET", path)).json()["object"]["sha"]
+
+    async def list_runs_for_sha(self, owner: str, repo: str, head_sha: str) -> list[WorkflowRun]:
+        """Workflow runs (any status) for one commit, newest first."""
+        resp = await self._request("GET", f"{_repo_path(owner, repo)}/actions/runs",
+                                   params={"head_sha": head_sha, "per_page": 30})
+        runs = [WorkflowRun.model_validate(r) for r in resp.json()["workflow_runs"]]
+        return sorted(runs, key=lambda r: r.created_at, reverse=True)
+
+    async def get_repo_info(self, owner: str, repo: str) -> RepoInfo:
+        """Description and topics of a repository (read token)."""
+        data = (await self._request("GET", _repo_path(owner, repo))).json()
+        return RepoInfo(full_name=data["full_name"], description=data.get("description"),
+                        topics=list(data.get("topics") or []), default_branch=data.get("default_branch"))
 
     async def get_rate_limit(self) -> RateLimit:
         """Core REST rate limit of the read token."""

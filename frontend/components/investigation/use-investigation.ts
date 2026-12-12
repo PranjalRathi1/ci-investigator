@@ -40,10 +40,13 @@ export function useInvestigation(id: string) {
 export type Connection = "connecting" | "open" | "reconnecting" | "closed" | "failed";
 
 /**
- * Live events over SSE. Events are deduplicated by seq (the SSE id). The stream is closed
- * as soon as a terminal event arrives; otherwise EventSource would reconnect forever.
- * While not terminal, a dropped connection shows as "reconnecting" and EventSource resumes
- * from Last-Event-ID by itself.
+ * Live events over SSE. Events are deduplicated by seq (the SSE id). The server ends the stream once the
+ * investigation has ended; if the last event received then is an ending one (report, error, stopped,
+ * interrupted), the stream is closed for good — otherwise EventSource would reconnect forever. An ending
+ * event is not acted on as it arrives: a replay can continue past "interrupted" with "resumed".
+ * Waiting for approval or for CI keeps the stream open (the server sends pings).
+ * While not ended, a dropped connection shows as "reconnecting" and EventSource resumes from
+ * Last-Event-ID by itself.
  */
 export function useEventStream(id: string, enabled: boolean) {
   const [events, setEvents] = useState<InvestigationEvent[]>([]);
@@ -53,23 +56,22 @@ export function useEventStream(id: string, enabled: boolean) {
   useEffect(() => {
     if (!enabled) return;
     const source = new EventSource(eventsUrl(id));
-    let terminal = false;
+    let ended = false;
 
     source.onopen = () => setConnection("open");
     source.onmessage = (message: MessageEvent<string>) => {
       const event = parseEnvelope(message.data);
       if (!event) return;
       setEvents((current) => insertEvent(current, event));
-      if (TERMINAL_EVENT_TYPES.has(event.type)) {
-        terminal = true;
-        source.close();
-        setConnection("closed");
-      } else {
-        setConnection("open");
-      }
+      ended = TERMINAL_EVENT_TYPES.has(event.type);
+      setConnection("open");
     };
     source.onerror = () => {
-      if (terminal) return;
+      if (ended) {
+        source.close();
+        setConnection("closed");
+        return;
+      }
       // CLOSED: the browser gave up (an HTTP error, not a dropped connection).
       setConnection(source.readyState === EventSource.CLOSED ? "failed" : "reconnecting");
     };
@@ -77,6 +79,7 @@ export function useEventStream(id: string, enabled: boolean) {
     return () => source.close();
   }, [id, enabled, attempt]);
 
+  /** Open the stream again (after "Reconnect", or after Resume continued an ended investigation). */
   const reconnect = useCallback(() => {
     setConnection("connecting");
     setAttempt((n) => n + 1);

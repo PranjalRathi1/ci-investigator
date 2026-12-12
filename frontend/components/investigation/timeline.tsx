@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useState, useTransition, type ReactNode } from "react";
 
+import { DiffView, ValidationChecks } from "@/components/investigation/diff-view";
 import { LogExcerpt } from "@/components/investigation/log-excerpt";
 import {
   BreakableId,
@@ -17,6 +18,7 @@ import {
 import { ApiError, createInvestigation } from "@/lib/api";
 import {
   CLASSIFICATION_DISPLAY,
+  outcomeDisplay,
   ruleLabel,
   str,
   strList,
@@ -361,13 +363,223 @@ function ReportContent({ event }: RowProps) {
     outputTokens: n(usage.output_tokens),
     costUsd: typeof usage.estimated_cost_usd === "number" ? usage.estimated_cost_usd : null,
   });
+  const verified = p.verified_outcome && typeof p.verified_outcome === "object"
+    ? (p.verified_outcome as Record<string, unknown>)
+    : null;
+  const outcome = verified ? str(verified.outcome) : null;
   return (
     <div className="flex flex-col gap-2">
+      {outcome ? (
+        <p>
+          <span className="font-medium">{outcomeDisplay(outcome).title}</span>
+          {str(verified?.detail) ? <span className="text-ink-2"> — {str(verified?.detail)}</span> : null}
+        </p>
+      ) : null}
       <p className="whitespace-pre-wrap">{str(p.summary) ?? ""}</p>
       {p.budget_limited === true ? (
         <p className="text-sm text-warn">Budget limited: {str(p.budget_reason) ?? "the AI budget ran out."}</p>
       ) : null}
       <p className="font-mono text-mono-sm text-ink-2 tabular-nums">{line}</p>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- the action stage
+
+function kindText(kind: unknown): string {
+  return kind === "fix_pr" ? "a draft fix PR" : kind === "rerun_failed_jobs" ? "a re-run of the failed jobs" : "no automatic action";
+}
+
+function validationChecks(value: unknown) {
+  return Array.isArray(value)
+    ? (value as Record<string, unknown>[]).map((c) => ({
+        check: str(c.check) ?? "check",
+        passed: c.passed === true,
+        detail: str(c.detail) ?? "",
+      }))
+    : [];
+}
+
+function ActionsProposedContent({ event }: RowProps) {
+  const p = event.payload;
+  return (
+    <div className="flex flex-col gap-1">
+      <p>
+        Proposed: <span className="font-medium">{kindText(p.kind)}</span>
+        {p.kind && p.executable !== true ? <span className="text-ink-2"> (suggestion only: actions are disabled for this repository)</span> : null}.
+      </p>
+      {str(p.why) ? <p className="text-sm">{str(p.why)}</p> : null}
+      {str(p.why_not) ? <p className="text-sm text-ink-2">Why not the other: {str(p.why_not)}</p> : null}
+    </div>
+  );
+}
+
+function PatchDetails({ diff, label }: { diff: string; label: string }) {
+  return (
+    <details className="group rounded-sm border border-rule">
+      <summary className="flex items-center gap-2 px-3 py-1.5 text-sm text-ink-2 select-none hover:text-ink [&::-webkit-details-marker]:hidden">
+        <ChevronIcon />
+        {label}
+      </summary>
+      <div className="border-t border-rule p-2">
+        <DiffView diff={diff} />
+      </div>
+    </details>
+  );
+}
+
+function FixGeneratedContent({ event }: RowProps) {
+  const p = event.payload;
+  const ok = p.ok === true;
+  const files = strList(p.files);
+  const lines = typeof p.lines_changed === "number" ? p.lines_changed : 0;
+  const checks = validationChecks(p.validation_checks);
+  const diff = str(p.diff);
+  return (
+    <div className="flex flex-col gap-2">
+      <p>
+        Patch for fix attempt {String(p.attempt ?? 1)}
+        {Number(p.generation ?? 1) > 1 ? ` (try ${String(p.generation)})` : ""}:{" "}
+        <span className={`font-medium ${ok ? "text-pass" : "text-fail"}`}>
+          {ok ? "passes the fix rules" : "rejected by the fix rules"}
+        </span>
+        {p.from_cache === true ? <span className="text-ink-2"> (reused from cache)</span> : null}
+      </p>
+      {files.length > 0 ? (
+        <p className="text-sm text-ink-2">
+          <span className="font-mono text-mono-sm text-ink">{files.join(", ")}</span> · {plural(lines, "line")} changed
+        </p>
+      ) : null}
+      <ValidationChecks checks={ok ? checks : checks.filter((c) => !c.passed)} />
+      {diff ? <PatchDetails diff={diff} label="Patch" /> : null}
+    </div>
+  );
+}
+
+function ApprovalRequestedContent({ event }: RowProps) {
+  const p = event.payload;
+  return (
+    <div className="flex flex-col gap-1">
+      <p>{str(p.summary) ?? "Waiting for your approval."}</p>
+      <p className="text-sm text-ink-2">Nothing is executed until you approve it in the Findings panel.</p>
+    </div>
+  );
+}
+
+function ApprovalDecidedContent({ event }: RowProps) {
+  const p = event.payload;
+  const approved = p.decision === "approve";
+  return (
+    <p>
+      {approved ? "Approved: executing " : "Rejected: nothing will be executed"}
+      {approved ? kindText(p.kind) : ""}.
+      {str(p.reason) ? <span className="text-ink-2"> Reason: {str(p.reason)}</span> : null}
+    </p>
+  );
+}
+
+function ActionExecutedContent({ event }: RowProps) {
+  const p = event.payload;
+  const prUrl = str(p.pr_url);
+  const runUrl = str(p.run_url);
+  if (p.kind === "fix_pr") {
+    return (
+      <div className="flex flex-col gap-1">
+        <p>
+          {p.reused === true ? "Reused the existing draft PR" : "Opened a draft PR"} from{" "}
+          <span className="font-mono text-mono-sm">{str(p.branch) ?? "the fix branch"}</span>. It is never merged
+          automatically.
+        </p>
+        {prUrl ? (
+          <p className="text-sm">
+            <ExternalLink href={prUrl}>Draft PR #{String(p.pr_number ?? "")}</ExternalLink>
+          </p>
+        ) : null}
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-1">
+      <p>
+        {p.triggered === false ? "GitHub already shows the re-run" : "Re-ran the failed jobs"}: attempt{" "}
+        <span className="tabular-nums">{String(p.rerun_attempt ?? "")}</span>.
+      </p>
+      {runUrl ? (
+        <p className="text-sm">
+          <ExternalLink href={runUrl}>Run</ExternalLink>
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function CiStatusContent({ event }: RowProps) {
+  const p = event.payload;
+  const status = str(p.status) ?? "pending";
+  const runUrl = str(p.run_url);
+  return (
+    <p className="flex flex-wrap items-baseline gap-x-2">
+      <span>
+        CI {status === "completed" ? `completed: ${str(p.conclusion) ?? "no conclusion"}` : status.replaceAll("_", " ")}
+        {str(p.detail) ? <span className="text-ink-2"> — {str(p.detail)}</span> : null}
+      </span>
+      {runUrl ? (
+        <ExternalLink href={runUrl} className="text-sm">
+          CI run
+        </ExternalLink>
+      ) : null}
+    </p>
+  );
+}
+
+function VerificationResultContent({ event }: RowProps) {
+  const p = event.payload;
+  const display = outcomeDisplay(str(p.outcome) ?? "unknown");
+  const tests = Array.isArray(p.per_test_outcomes) ? (p.per_test_outcomes as Record<string, unknown>[]) : [];
+  return (
+    <div className="flex flex-col gap-2">
+      <p>
+        <span className={`font-medium ${display.tone === "pass" ? "text-pass" : display.tone === "fail" ? "text-fail" : display.tone === "warn" ? "text-warn" : ""}`}>
+          {display.title}
+        </span>
+        {str(p.detail) ? <span className="text-ink-2"> — {str(p.detail)}</span> : null}
+      </p>
+      {tests.length > 0 ? (
+        <ul aria-label="Per-test outcomes" className="flex flex-col gap-0.5 text-sm">
+          {tests.map((t) => (
+            <li key={str(t.test_id) ?? ""} className="flex flex-wrap items-baseline gap-x-2">
+              <span className={`w-14 shrink-0 ${t.outcome === "passed" ? "text-pass" : t.outcome === "failed" ? "text-fail" : "text-ink-2"}`}>
+                {str(t.outcome) ?? ""}
+              </span>
+              <span className="min-w-0 font-mono text-mono-sm break-words">
+                <BreakableId value={str(t.test_id) ?? ""} />
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {str(p.run_url) ? (
+        <p className="text-sm">
+          <ExternalLink href={str(p.run_url) ?? ""}>CI run</ExternalLink>
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function HandoverContent({ event }: RowProps) {
+  const p = event.payload;
+  const lookAt = strList(p.look_at);
+  return (
+    <div className="flex flex-col gap-1">
+      <p>{str(p.reason) ?? "A person needs to look at this."}</p>
+      {lookAt.length > 0 ? (
+        <ul className="flex list-disc flex-col gap-0.5 pl-5 text-sm text-ink-2 marker:text-ink-3">
+          {lookAt.map((item) => (
+            <li key={item}>{item}</li>
+          ))}
+        </ul>
+      ) : null}
     </div>
   );
 }
@@ -425,6 +637,16 @@ const ROWS: Record<string, RowSpec> = {
   diagnosis_proposed: { label: "Diagnosis", Content: DiagnosisContent },
   evidence_check: { label: "Evidence check", Content: EvidenceCheckContent },
   report_delta: { label: "Summary", Content: SummaryDraftContent },
+  diagnosis_report: { label: "Diagnosis report", Content: ReportContent },
+  actions_proposed: { label: "Action", Content: ActionsProposedContent },
+  fix_generated: { label: "Patch", Content: FixGeneratedContent },
+  approval_requested: { label: "Approval", tone: "warn", Content: ApprovalRequestedContent },
+  approval_decided: { label: "Decision", Content: ApprovalDecidedContent },
+  action_executed: { label: "Executed", Content: ActionExecutedContent },
+  ci_status: { label: "CI", Content: CiStatusContent },
+  verification_result: { label: "CI result", Content: VerificationResultContent },
+  handover: { label: "Handover", tone: "info", Content: HandoverContent },
+  resumed: { label: "Resumed", tone: "info", Content: MessageContent },
   report: { label: "Report", Content: ReportContent },
   error: { label: "Error", tone: "fail", Content: ErrorContent },
   stopped: { label: "Stopped", tone: "info", Content: MessageContent },

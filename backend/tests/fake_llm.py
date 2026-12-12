@@ -22,12 +22,16 @@ class FakeScript:
     def __init__(self, agent_steps: list[ToolStep] | None = None,
                  diagnosis: list[dict] | Callable[[list], list[dict]] | None = None,
                  summary: str = "Fake summary: see the findings below.",
-                 errors: list[Exception] | None = None):
+                 errors: list[Exception] | None = None,
+                 fixes: list[dict | Callable[[list], dict]] | None = None):
         self.agent_steps = list(agent_steps or [])  # consumed in order; then the agent answers with text
         self._initial_steps = list(self.agent_steps)  # and the next investigation starts the script again
         self.diagnosis = diagnosis or []
         self.summary = summary
         self.errors = list(errors or [])  # raised one per call, before answering
+        # generate_fix answers, used in order and then from the start again; none scripted: an empty (invalid) fix
+        self.fixes = list(fixes or [])
+        self._fix_calls = 0
         self.calls: list[dict] = []
         self.prompts: list[list] = []
         self._last_input = 0
@@ -45,9 +49,16 @@ class FakeScript:
         self._last_input = inp if role in ("agent", "diagnose") else self._last_input
         self.calls.append({"role": role, "prompt_chars": chars, "max_tokens": max_tokens})
         self.prompts.append(list(messages))  # what the model was sent
-        if self.errors:
-            raise self.errors.pop(0)
+        if self.errors and (error := self.errors.pop(0)) is not None:  # None: this call answers normally
+            raise error
         return {"input_tokens": inp, "cached": cached}
+
+    def next_fix(self, messages: list) -> dict:
+        if not self.fixes:
+            return {"edits": [], "rationale": "No fix scripted.", "risk_notes": "None."}
+        fix = self.fixes[self._fix_calls % len(self.fixes)]
+        self._fix_calls += 1
+        return fix(messages) if callable(fix) else fix
 
     @staticmethod
     def usage(record: dict, output: str) -> dict:
@@ -92,11 +103,16 @@ class FakeLLM(BaseChatModel):
 
     def with_structured_output(self, schema: Any, *, include_raw: bool = False, **kwargs: Any):
         async def run(messages: list) -> Any:
-            record = self.script._record("diagnose", messages, self.max_tokens)
-            tests = self.script.diagnosis(messages) if callable(self.script.diagnosis) else self.script.diagnosis
-            content = json.dumps({"tests": tests})
+            role = "fix" if self.role == "fix" else "diagnose"
+            record = self.script._record(role, messages, self.max_tokens)
+            if role == "fix":
+                answer = self.script.next_fix(messages)
+            else:
+                tests = self.script.diagnosis(messages) if callable(self.script.diagnosis) else self.script.diagnosis
+                answer = {"tests": tests}
+            content = json.dumps(answer)
             raw = AIMessage(content=content, usage_metadata=FakeScript.usage(record, content))
-            parsed = schema.model_validate({"tests": tests})
+            parsed = schema.model_validate(answer)
             return {"raw": raw, "parsed": parsed, "parsing_error": None} if include_raw else parsed
 
         return RunnableLambda(run)

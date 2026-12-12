@@ -1,18 +1,25 @@
-"""The investigation graph (LangGraph). thread_id = investigation id.
+"""The investigation graph (LangGraph). thread_id = investigation id. One thread from the run URL to the
+verified outcome:
 
-    START → ingest ─(no failed jobs)──────────────────────────────┐
-              │                                                   │
-              ▼                                                   │
-            agent ⇄ tools   (MCP tools; budget + call limits)     │
-              │                                                   │
-              ▼                                                   │
-           diagnose   (1 structured-output call; skipped when over budget)
-              │                                                   │
-              ▼                                                   │
-         evidence_gate  (pure Python rules decide; zero LLM)      │
-              │                                                   │
-              ▼                                                   ▼
-            report   (summary: 1 streamed call or a template) → END
+    START ─(new)──► ingest ─(no failed jobs)─────────────────────────┐
+      │               │                                             │
+      │               ▼                                             │
+      │             agent ⇄ tools   (MCP tools; budget + call limits)
+      │               │                                             │
+      │               ▼                                             │
+      │            diagnose   (1 structured-output call; skipped when over budget)
+      │               │                                             │
+      │               ▼                                             │
+      │          evidence_gate  (pure Python rules decide; zero LLM)│
+      │               │                                             ▼
+      │               ▼
+      │           summarize   (summary: 1 streamed call or a template; "diagnosis_report"; L1 cache)
+      │               │
+      └─(cache hit)─► propose_actions → [generate_fix] → request_approval → await_approval (interrupt)
+                        → execute_action → verify → retry / handover   (app/agent/action_stage.py)
+                                    │
+                                    ▼
+                                  report   (the final report with the verified outcome) → END
 
 Every node appends events for the UI. The model never sees more than 3000 characters of a tool
 result; the full payload stays in the state for the UI and the gate. Repeated identical tool calls
@@ -33,6 +40,9 @@ from langchain_core.tools import BaseTool
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
+from app.agent import plain
+from app.agent.action_stage import add_action_stage, verified_outcome
+
 from app.agent import budget as b
 from app.agent.llm import LiveLLMDisabled, ModelFactory, call_with_retry
 from app.agent.prompts import (
@@ -52,13 +62,13 @@ from app.mcp_server.registry import GitHubFactory
 from app.mcp_server.server import CACHE_FLAG
 from app.mcp_server.tool_cache import ToolCache, cached_run_tool, call_key
 from app.pipeline.ingest import ingest_run
-from app.rules.evidence import EvidenceSource, decide, gather_facts
+from app.rules.evidence import EvidenceSource, decide, fetch_key, gather_facts
 
 MAX_SUBJECTS = 8  # failing tests analysed per investigation (each one costs history lookups)
 UI_PAYLOAD_MAX_CHARS = 2000
 UI_SUMMARY_MAX_CHARS = 300
 SUMMARY_MAX_WORDS = 120
-SUMMARY_PROMPT_CHARS_ESTIMATE = 3000
+SUMMARY_PROMPT_CHARS_ESTIMATE = 3000 + plain.PROJECT_CONTEXT_MAX_CHARS
 DUPLICATE_CALL_TEXT = "(already retrieved above)"
 
 
@@ -75,6 +85,12 @@ class AgentDeps:
     prices: b.Prices | None = None
     report_delta_seconds: float = 0.5
     retry_sleep: Any = asyncio.sleep
+    # the action stage
+    write_github: GitHubFactory | None = None  # executes approved actions (the client's write guard: demo repo only)
+    app_url: str = "http://localhost:3000"  # the frontend, for the link back from a fix PR
+    ci_poll_seconds: float = 15.0
+    ci_timeout_seconds: float = 600.0
+    poll_sleep: Any = asyncio.sleep
     _models: dict = field(default_factory=dict)
 
     def model(self, role: str, max_tokens: int):
@@ -98,6 +114,24 @@ class State(TypedDict, total=False):
     diagnosis: dict | None
     notes: Annotated[list[str], operator.add]
     findings: list[dict]
+    summary: str
+    summary_source: str
+    from_cache: bool  # started from a cached diagnosis: only the action stage runs
+    cached_from: str | None
+    # the action stage (app/agent/action_stage.py)
+    plan: dict | None
+    next_step: str
+    fix_round: dict
+    fix: dict | None
+    fix_attempts: list[dict]
+    pending_action: dict | None
+    decision: dict | None
+    actions: list[dict]
+    executed: dict | None
+    verifications: list[dict]
+    noise_rerun_offered: bool
+    handover_reason: str | None
+    handover: dict | None
 
 
 # ---------------------------------------------------------------- helpers
@@ -235,7 +269,7 @@ def build_graph(deps: AgentDeps, checkpointer: Any = None):
                           if len(subjects) > MAX_SUBJECTS else [])}
 
     def after_ingest(state: State) -> str:
-        return "agent" if state["subjects"] else "report"
+        return "agent" if state["subjects"] else "summarize"
 
     # -- 2. agent ⇄ tools
     async def agent(state: State, config: RunnableConfig) -> dict:
@@ -246,7 +280,8 @@ def build_graph(deps: AgentDeps, checkpointer: Any = None):
         prompt_chars = _chars(convo) + tool_schema_chars
         estimate = b.estimate_tokens(prompt_chars, limits.max_output_tokens_agent_step)
         reserve = (b.estimate_tokens(prompt_chars + len(DIAGNOSE_INSTRUCTION), limits.max_output_tokens_diagnose)
-                   + b.estimate_tokens(SUMMARY_PROMPT_CHARS_ESTIMATE, limits.max_output_tokens_summary))
+                   + b.estimate_tokens(SUMMARY_PROMPT_CHARS_ESTIMATE, limits.max_output_tokens_summary)
+                   + limits.fix_stage_reserve_tokens)
         reason = b.check_call(state["usage"], estimate, await repo.tokens_used_today(), limits,
                               reserve_tokens=reserve, reserve_calls=2)
         if reason:
@@ -328,7 +363,8 @@ def build_graph(deps: AgentDeps, checkpointer: Any = None):
         convo = list(state["messages"]) + [HumanMessage(DIAGNOSE_INSTRUCTION)]
         prompt_chars = _chars(convo) + len(json.dumps(Diagnosis.model_json_schema()))
         estimate = b.estimate_tokens(prompt_chars, limits.max_output_tokens_diagnose)
-        reason = b.check_call(state["usage"], estimate, await repo.tokens_used_today(), limits)
+        reason = b.check_call(state["usage"], estimate, await repo.tokens_used_today(), limits,
+                              reserve_tokens=limits.fix_stage_reserve_tokens)
         if reason:
             await emit(state, "budget_limited", {"node": "diagnose", "reason": reason})
             return {"budget_limited": True, "budget_reason": reason, "diagnosis": None}
@@ -354,17 +390,14 @@ def build_graph(deps: AgentDeps, checkpointer: Any = None):
         facts = state["facts"]
         usage = dict(state["usage"])
         verifier_results: list[dict] = []
+        fetched: dict[str, dict] = {}  # fetch_key -> result; events are emitted afterwards, in sequential order
 
         async def fetch(tool: str, args: dict) -> dict | None:
             text, is_error, hit = await cached_run_tool(tool, args, deps.verifier_github, deps.log_cache,
                                                         deps.tool_cache)
             payload, _ = _parse_tool_text(text)
-            usage["verifier_tool_calls"] += 1
-            verifier_results.append({"tool": tool, "args": args, "payload": payload, "ok": not is_error,
-                                     "cache_hit": hit, "source": "verifier"})
-            await emit(state, "tool_result", {"tool": tool, "ok": not is_error, "cache_hit": hit, "by": "verifier",
-                                              "summary": summarize_result(tool, payload),
-                                              "payload": _ui_payload(payload)})
+            fetched[fetch_key(tool, args)] = {"tool": tool, "args": args, "payload": payload, "ok": not is_error,
+                                              "cache_hit": hit, "source": "verifier"}
             return None if is_error else payload
 
         known = list(state.get("tool_results") or [])
@@ -376,6 +409,13 @@ def build_graph(deps: AgentDeps, checkpointer: Any = None):
             proposal = proposals.get(subject["id"])
             gathered = await gather_facts(subject, jobs.get(subject["job_id"]), facts["run"], proposal, source,
                                           facts["run_id"])
+            for tool, args in gathered.verifier_calls:  # the order a sequential gate would have fetched them in
+                result = fetched[fetch_key(tool, args)]
+                usage["verifier_tool_calls"] += 1
+                verifier_results.append(result)
+                await emit(state, "tool_result", {"tool": tool, "ok": result["ok"], "cache_hit": result["cache_hit"],
+                                                  "by": "verifier", "summary": summarize_result(tool, result["payload"]),
+                                                  "payload": _ui_payload(result["payload"])})
             source.known = known + verifier_results
             if proposal is None:
                 gathered.notes.append(f"budget limited: {state['budget_reason']}" if state.get("budget_limited")
@@ -392,68 +432,109 @@ def build_graph(deps: AgentDeps, checkpointer: Any = None):
             })
         return {"findings": findings, "tool_results": verifier_results, "usage": usage}
 
-    # -- 5. report
-    async def report(state: State, config: RunnableConfig) -> dict:
-        facts = state["facts"]
+    # -- 5. summarize: the end of the diagnosis (the level-1 cache stores and replays up to here)
+    async def summarize(state: State, config: RunnableConfig) -> dict:
         findings = state.get("findings") or []
         usage = dict(state.get("usage") or b.empty_usage())
-        notes = list(state.get("notes") or [])
+        notes: list[str] = []
         summary, source = template_summary(findings), "template"
+        plain_text, model_input = None, ""
         if findings and state.get("budget_limited"):
             notes.append("Template summary: the investigation is budget-limited, so no further AI calls are made.")
         elif findings:
-            compact = {"findings": [{k: f[k] for k in ("test_id", "classification", "confidence",
-                                                       "recommended_action", "suspected_file", "adjusted_reason")}
-                                    for f in findings], "budget_limited": state.get("budget_limited", False)}
-            prompt = [SystemMessage(SUMMARY_SYSTEM_PROMPT), HumanMessage(summary_message(compact))]
+            compact = {"findings": [{"n": i, **{k: f[k] for k in ("test_id", "classification", "confidence",
+                                                                  "recommended_action", "suspected_file",
+                                                                  "adjusted_reason")}}
+                                    for i, f in enumerate(findings, 1)],
+                       "budget_limited": state.get("budget_limited", False)}
+            model_input = summary_message(compact, await plain.project_context(state, deps))
+            prompt = [SystemMessage(SUMMARY_SYSTEM_PROMPT), HumanMessage(model_input)]
             prompt_chars = _chars(prompt)
             estimate = b.estimate_tokens(prompt_chars, limits.max_output_tokens_summary)
-            reason = b.check_call(usage, estimate, await repo.tokens_used_today(), limits)
+            reason = b.check_call(usage, estimate, await repo.tokens_used_today(), limits,
+                                  reserve_tokens=limits.fix_stage_reserve_tokens)
             if reason:
                 notes.append(f"Template summary instead of an AI summary: {reason}")
             else:
                 try:
                     text, usage = await _stream_summary(state, prompt, prompt_chars, usage, config)
+                    text, plain_text = plain.split_summary(text)
                     summary, source = _cap_words(text, SUMMARY_MAX_WORDS), "llm"
                 except LiveLLMDisabled:
                     raise
                 except Exception as exc:
                     notes.append(f"Template summary instead of an AI summary: the call failed ({type(exc).__name__}).")
+        findings, plain_notes = plain.plain_summaries(findings, plain_text, model_input)
+        notes += plain_notes
+        state = {**state, "findings": findings}
 
-        run = facts["run"]
-        result = Report(
-            owner=facts["owner"], repo=facts["repo"], run_id=facts["run_id"], run_attempt=run["run_attempt"],
-            head_sha=run["head_sha"], findings=[Finding.model_validate(f) for f in findings], summary=summary,
-            summary_source=source, budget_limited=bool(state.get("budget_limited")),
-            budget_reason=state.get("budget_reason"),
-            usage=Usage(**usage, estimated_cost_usd=b.estimated_cost_usd(usage, deps.prices),
-                        budget_limited=bool(state.get("budget_limited")), budget_reason=state.get("budget_reason")),
-            agent_version=AGENT_VERSION, model=deps.model_name, notes=notes,
-        )
-        investigation_id = uuid.UUID(state["investigation_id"])
-        await emit(state, "report", result.model_dump())
+        update = {"usage": usage, "summary": summary, "summary_source": source, "notes": notes, "findings": findings}
+        result = _report({**state, **update, "notes": list(state.get("notes") or []) + notes})
+        await emit(state, "diagnosis_report", result.model_dump())
         if not result.budget_limited:
+            investigation_id = uuid.UUID(state["investigation_id"])
             inv = await repo.get_investigation(investigation_id)
             if inv and inv.get("cache_key"):
-                await repo.put_investigation_cache(inv["cache_key"], investigation_id)
-        await repo.set_status(investigation_id, "completed")
-        return {"usage": usage}
+                snapshot = {k: state.get(k) for k in ("facts", "subjects", "subjects_skipped", "findings",
+                                                     "budget_limited", "budget_reason")}
+                snapshot |= {"summary": summary, "summary_source": source,
+                             "notes": list(state.get("notes") or []) + notes}
+                await repo.put_investigation_cache(inv["cache_key"], investigation_id, snapshot)
+        return update
+
+    def _report(state: dict) -> Report:
+        facts = state["facts"]
+        run = facts["run"]
+        usage = dict(state.get("usage") or b.empty_usage())
+        budget_limited = bool(state.get("budget_limited"))
+        return Report(
+            owner=facts["owner"], repo=facts["repo"], run_id=facts["run_id"], run_attempt=run["run_attempt"],
+            head_sha=run["head_sha"], findings=[Finding.model_validate(f) for f in state.get("findings") or []],
+            summary=state["summary"], summary_source=state["summary_source"], budget_limited=budget_limited,
+            budget_reason=state.get("budget_reason"),
+            usage=Usage(**usage, estimated_cost_usd=b.estimated_cost_usd(usage, deps.prices),
+                        budget_limited=budget_limited, budget_reason=state.get("budget_reason")),
+            agent_version=AGENT_VERSION, model=deps.model_name, notes=list(state.get("notes") or []),
+        )
+
+    # -- 6. report: the final report, with the verified outcome (built only from verification results)
+    async def report(state: State) -> dict:
+        result = _report(state)
+        result.actions = list(state.get("actions") or [])
+        result.verified_outcome = verified_outcome(state)
+        result.plain_outcome = plain_outcome_of(state.get("verifications") or [])
+        payload = result.model_dump()
+        if state.get("cached_from"):
+            payload["cached_from_investigation_id"] = state["cached_from"]
+        await emit(state, "report", payload)
+        await repo.set_status(uuid.UUID(state["investigation_id"]), "completed")
+        return {}
 
     async def _stream_summary(state: State, prompt: list, prompt_chars: int, usage: dict,
                               config: RunnableConfig) -> tuple[str, dict]:
+        """Stream the overall summary as report_delta events; the plain part after PLAIN_MARKER is not
+        streamed (it is checked first). A possible partial marker at the end is held back."""
         model = deps.model("summary", limits.max_output_tokens_summary)
-        text, pending, total = "", "", None
+        text, sent, total = "", 0, None
         last_emit = time.monotonic()
+        hold = len(plain.PLAIN_MARKER) - 1
+
+        def visible_end(final: bool) -> int:
+            marker = text.find(plain.PLAIN_MARKER)
+            if marker >= 0:
+                return max(sent, len(text[:marker].rstrip()))
+            return len(text) if final else max(sent, len(text) - hold)
+
         async for chunk in model.astream(prompt, config):
             total = chunk if total is None else total + chunk
-            piece = _text_of(chunk.content)
-            text += piece
-            pending += piece
-            if pending and time.monotonic() - last_emit >= deps.report_delta_seconds:
-                await emit(state, "report_delta", {"text": pending})
-                pending, last_emit = "", time.monotonic()
-        if pending:
-            await emit(state, "report_delta", {"text": pending})
+            text += _text_of(chunk.content)
+            end = visible_end(False)
+            if end > sent and time.monotonic() - last_emit >= deps.report_delta_seconds:
+                await emit(state, "report_delta", {"text": text[sent:end]})
+                sent, last_emit = end, time.monotonic()
+        end = visible_end(True)
+        if end > sent:
+            await emit(state, "report_delta", {"text": text[sent:end]})
         usage = await record(state, "summary", usage, total, prompt_chars, len(text))
         return text, usage
 
@@ -463,15 +544,28 @@ def build_graph(deps: AgentDeps, checkpointer: Any = None):
     graph.add_node("tools", tools)
     graph.add_node("diagnose", diagnose)
     graph.add_node("evidence_gate", evidence_gate)
+    graph.add_node("summarize", summarize)
     graph.add_node("report", report)
-    graph.add_edge(START, "ingest")
-    graph.add_conditional_edges("ingest", after_ingest, ["agent", "report"])
+    graph.add_conditional_edges(START, lambda s: "propose_actions" if s.get("from_cache") else "ingest",
+                                ["ingest", "propose_actions"])
+    graph.add_conditional_edges("ingest", after_ingest, ["agent", "summarize"])
     graph.add_conditional_edges("agent", after_agent, ["tools", "diagnose"])
     graph.add_conditional_edges("tools", after_tools, ["agent", "diagnose"])
     graph.add_edge("diagnose", "evidence_gate")
-    graph.add_edge("evidence_gate", "report")
+    graph.add_edge("evidence_gate", "summarize")
+    graph.add_edge("summarize", "propose_actions")
+    add_action_stage(graph, deps, emit, record)
     graph.add_edge("report", END)
     return graph.compile(checkpointer=checkpointer)
+
+
+def plain_outcome_of(verifications: list[dict]) -> str | None:
+    """Built fresh from this investigation's own verification results (never from a cache)."""
+    if not verifications:
+        return None
+    last = verifications[-1]
+    fix = next((v for v in reversed(verifications) if v["kind"] == "fix_pr"), None) if last["noise"] else None
+    return plain.plain_outcome(last, fix)
 
 
 def _counts(usage: dict) -> dict:

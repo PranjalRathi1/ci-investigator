@@ -81,12 +81,50 @@ class Diagnosis(BaseModel):
     tests: list[TestDiagnosis]
 
 
+# ---------------------------------------------------------------- the fix (OpenAI strict JSON schema)
+
+RATIONALE_MAX_WORDS = 80
+RISK_NOTES_MAX_WORDS = 50
+
+
+class FixEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(description="Repository path of an existing source file (never a test or workflow file).")
+    old_snippet: str = Field(description="Text copied EXACTLY from the current file; it must occur exactly once.")
+    new_snippet: str = Field(description="The replacement text.")
+
+
+class FixProposal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    edits: list[FixEdit]
+    rationale: str = Field(description="At most 80 words: why this change fixes the failing test.")
+    risk_notes: str = Field(description="At most 50 words: what else this change could affect.")
+
+    @field_validator("rationale")
+    @classmethod
+    def _cap_rationale(cls, value: str) -> str:
+        return cap_words(value, RATIONALE_MAX_WORDS)
+
+    @field_validator("risk_notes")
+    @classmethod
+    def _cap_risks(cls, value: str) -> str:
+        return cap_words(value, RISK_NOTES_MAX_WORDS)
+
+
 # ---------------------------------------------------------------- report
 
 class RuleCheck(BaseModel):
     rule: str
     passed: bool
     detail: str
+
+
+class PlainSummary(BaseModel):
+    """'In simple terms' for one failing test: the model's text if it passed the consistency check
+    (app/agent/plain.py), else the classification's template."""
+    what_broke: str
+    what_to_do: str
+    source: Literal["llm", "template"]
 
 
 class Finding(BaseModel):
@@ -107,6 +145,7 @@ class Finding(BaseModel):
     alternatives_considered: list[AlternativeConsidered] = []  # from the AI's diagnosis
     adjusted_reason: str | None = None  # "Adjusted by evidence rules because …"
     fetched_by_verifier: list[str] = []
+    plain_summary: PlainSummary | None = None
 
 
 class Usage(BaseModel):
@@ -136,3 +175,8 @@ class Report(BaseModel):
     agent_version: str
     model: str
     notes: list[str] = []  # e.g. why the agent stopped early, why the summary is a template
+    # The action stage (absent in the diagnosis_report event): what was proposed and done, and what CI said.
+    # The outcome comes ONLY from verification results, never from LLM text.
+    actions: list[dict] = []
+    verified_outcome: dict | None = None
+    plain_outcome: str | None = None  # one plain sentence, built only from the verification result
