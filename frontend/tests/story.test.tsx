@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { readOpen, writeOpen } from "@/components/investigation/findings-panel";
-import { InvestigationScreen } from "@/components/investigation/investigation-view";
+import { InvestigationScreen, ResumeControl } from "@/components/investigation/investigation-view";
 import type { Investigation } from "@/lib/api";
 import { deriveAction, deriveFindings, type InvestigationEvent } from "@/lib/events";
 import { NO_PATCH_FOR_LANGUAGE, PATCH_FILE, actionTitle, diagnosisProgress, patchText, whatWeDid } from "@/lib/story";
@@ -312,18 +312,18 @@ describe("E: an environment failure on a branch with no green run", () => {
     const html = page(env, env.events, "completed");
     const view = defaultView(html);
     assert.ok(view.includes("The “Install” step"));
-    assert.ok(
-      view.includes(
-        "Specifically: requirements.txt pins pytest==99.0.0, which doesn't exist (the latest available is 9.2.0). " +
-          "Change the pin. It came in with the change “build: bump pytest”, compared with main (this branch has no passing run).",
-      ),
-    );
+    // "What to do" tells the user directly what to change; where it came from is its own line
+    assert.ok(view.includes("What to do: Change the pytest pin in requirements.txt to a version that exists (latest: 9.2.0)."), view);
+    assert.ok(view.includes("Where it came from: the change “build: bump pytest”, compared with main (this branch has no passing run)."));
+    assert.ok(!view.includes("Specifically:"), "the instruction is not repeated");
+    assert.ok(!/explain the setup|the report also/i.test(text(html)), "never 'explain the setup problem' or 'the report also says'");
     assert.ok(view.includes("We didn't change anything: this is a setup problem, not a code problem."));
     assert.ok(!view.includes("Approve") && !view.includes("Download .patch") && !view.includes("Suggested fix"));
     // the commit and the comparison are in the technical details
     const tech = text(technical(html));
     assert.ok(tech.includes("requirements.txt changed (compared with main (this branch has no passing run)): +pytest==99.0.0 in eeeeeee (build: bump pytest)"));
     assert.ok(tech.includes("pip found no pytest==99.0.0; the latest available is 9.2.0"));
+    assert.ok(tech.includes("Action Change the pytest pin in requirements.txt to a version that exists (latest: 9.2.0)."), "the card's action");
   });
 
   test("progress says the branch never passed, so it compared with main", () => {
@@ -338,6 +338,58 @@ beforeEach(() => {
 });
 afterEach(() => {
   if (saved) Object.defineProperty(globalThis, "window", saved);
+});
+
+describe("bugs from the live run", () => {
+  test("What we did: a step written twice (two processes ran it) shows once, never as 'a second fix'", () => {
+    const findings = deriveFindings(run18.events);
+    const once = whatWeDid(run18.events, findings.cards).done.map((s) => s.text);
+    const repeated = new Set(["fix_generated", "approval_requested", "approval_decided", "action_executed", "verification_result"]);
+    const twice = run18.events.flatMap((e) => (repeated.has(e.type) ? [e, { ...e, seq: e.seq + 1000 }] : [e]));
+    const did = whatWeDid(twice, findings.cards).done.map((s) => s.text);
+    assert.deepEqual(did, once);
+    assert.ok(!did.some((t) => t.includes("second fix")), did.join(" | "));
+  });
+
+  test("What we did: a real second attempt is still 'a second fix'", () => {
+    const fix = run18.events.find((e) => e.type === "fix_generated" && e.payload.ok === true);
+    assert.ok(fix);
+    const second = { ...fix, seq: 9999, payload: { ...fix.payload, attempt: 2 } };
+    const did = whatWeDid([...run18.events, second], deriveFindings(run18.events).cards).done.map((s) => s.text);
+    assert.equal(did.filter((t) => t.includes("a second fix")).length, 1, did.join(" | "));
+  });
+
+  test("tool-result rows show the full summary and never the model's truncation mark", () => {
+    const html = page(env, env.events, "completed");
+    const row = env.events.find((e) => e.type === "tool_result" && e.payload.by === "verifier" && e.payload.tool === "compare_commits");
+    assert.ok(row);
+    const summary = String(row.payload.summary);
+    assert.ok(summary.length > 300, "the long no-green-run summary is not cut");
+    assert.ok(text(technical(html)).includes(text(summary)));
+    assert.ok(!html.includes("[truncated:"));
+    // an event stored before the fix still carries the mark: it is not shown
+    const old = env.events.map((e) =>
+      e.seq === row.seq
+        ? { ...e, payload: { ...e.payload, summary: `${summary.slice(0, 300)}\n...[truncated: 77 more characters]`, payload: '{"a": 1}\n...[truncated: 9 more characters]' } }
+        : e,
+    );
+    assert.ok(!page(env, old, "completed").includes("truncated:"));
+  });
+
+  test("Resume is offered once interrupted, and is disabled while a resume is in progress", () => {
+    const events: InvestigationEvent[] = [
+      ...until(run18.events, "run_summary"),
+      { seq: 500, type: "interrupted", payload: { message: "The server running this investigation stopped." }, createdAt: "2026-12-14T10:00:00Z" },
+    ];
+    const html = page(run18, events, "interrupted");
+    assert.ok(html.includes("Resume from last checkpoint"));
+    const button = html.match(/<button[^>]*>(?:(?!<\/button>)[\s\S])*Resume from last checkpoint/)?.[0] ?? "";
+    assert.ok(button && !button.includes('disabled=""'), "enabled before a click");
+    const resuming = renderToStaticMarkup(<ResumeControl investigationId="x" onResumed={() => {}} initiallyResuming />);
+    assert.ok(/<button[^>]*disabled=""[^>]*>[\s\S]*Resuming…/.test(resuming), resuming);
+    // still running elsewhere: no interrupted event, so no Resume
+    assert.ok(!page(run18, until(run18.events, "run_summary"), "running").includes("Resume from last checkpoint"));
+  });
 });
 
 describe("timeline numbering", () => {

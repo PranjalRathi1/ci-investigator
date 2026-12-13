@@ -38,11 +38,19 @@ class FakeRepo:
         self.events[investigation_id].append({"seq": seq, "type": type_, "payload": payload or {}})
         return seq
 
+    async def mark_interrupted(self, investigation_id, message, owner_id=None):
+        """No lease here: the cancelled process is the owner."""
+        if self.investigations[investigation_id]["status"] not in ("queued", "running"):
+            return False
+        await self.append_event(investigation_id, "interrupted", {"message": message})
+        await self.set_status(investigation_id, "interrupted", error=message)
+        return True
+
 
 @pytest.fixture
 def fake(monkeypatch, main):
     fake = FakeRepo()
-    for name in ("get_investigation", "set_status", "append_event"):
+    for name in ("get_investigation", "set_status", "append_event", "mark_interrupted"):
         monkeypatch.setattr(main.repo, name, getattr(fake, name))
     monkeypatch.setattr(main, "_tasks", {})
     return fake

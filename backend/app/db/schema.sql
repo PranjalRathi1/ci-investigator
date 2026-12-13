@@ -93,3 +93,10 @@ CREATE INDEX IF NOT EXISTS actions_decided_idx ON actions (decided_at) WHERE dec
 -- The gated diagnosis (facts, subjects, findings, summary) of a cached investigation: a cache hit replays the
 -- diagnosis events and starts the action stage fresh from this snapshot.
 ALTER TABLE investigation_cache ADD COLUMN IF NOT EXISTS diagnosis jsonb;
+
+-- Lease: the process running an investigation (owner_id, random per process) refreshes heartbeat_at every 10 s
+-- while it runs it, including CI polling waits. Another process may take an investigation over only when its
+-- heartbeat is older than 60 s (or NULL: released, or never held), with one atomic UPDATE ... RETURNING.
+-- Investigations waiting for approval have no running task and hold no lease.
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS owner_id     text;
+ALTER TABLE investigations ADD COLUMN IF NOT EXISTS heartbeat_at timestamptz;

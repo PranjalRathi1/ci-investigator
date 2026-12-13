@@ -5,8 +5,13 @@ which the agent itself calls over HTTP.
 POST /investigations: rate limits per client → daily token budget → level-1 cache (instant replay of the
 diagnosis, then a fresh action stage) → in-flight dedupe → concurrency limit → start the graph
 (app/agent/runner.py). POST .../actions/{action_id}/approve|reject answers the graph's approval interrupt;
-POST .../resume continues an interrupted investigation from its last checkpoint. At startup, investigations
-left 'running' become 'interrupted' and those waiting for CI resume polling.
+POST .../resume continues an interrupted investigation from its last checkpoint.
+
+Several processes may share one database (a local server and Render, or two Render instances during a deploy), so
+each investigation has a lease (app/agent/lease.py): the process running it refreshes a heartbeat every 10 s.
+An investigation whose heartbeat is older than 60 s has no live owner: at startup, and whenever it is read
+(GET or the event stream), 'queued'/'running' becomes 'interrupted' and 'waiting_ci' is claimed and its CI polling
+resumed here. A live lease is never taken over; resuming one answers 409.
 
 Local (from backend/): python run_dev.py   (uses a SelectorEventLoop on Windows, which async psycopg needs)
 Production (Render):   uvicorn app.main:app --host 0.0.0.0 --port $PORT
@@ -23,7 +28,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
-from app.agent import budget
+from app.agent import budget, lease
 from app.agent.cache import CACHE_MAX_AGE_SECONDS, compute_cache_key, replay
 from app.agent.llm import openai_model_name
 from app.agent.action_stage import action_id_of
@@ -46,8 +51,12 @@ STREAM_CLOSE_STATUSES = {"completed", "failed", "stopped", "interrupted"}
 FINISHED_STATUSES = {"completed", "failed", "interrupted"}
 CANCEL_WAIT_SECONDS = 10.0
 SETTLE_WAIT_SECONDS = 10.0  # an approval waits this long for the graph to finish pausing
-RESTART_MESSAGE = "The server restarted during the investigation. Resume continues from the last checkpoint."
-PRIVATE_COLUMNS = {"client_ip_hash", "cache_key"}  # never sent to the browser
+RESTART_MESSAGE = ("The server running this investigation stopped before it finished. Resume continues from the "
+                   "last checkpoint.")
+RUNNING_ELSEWHERE = "This investigation is still running elsewhere (another server process is working on it)."
+# Statuses with a running task, so with a lease that must stay alive (awaiting_approval has no task).
+TAKEOVER_STATUSES = ("queued", "running", "waiting_ci")
+PRIVATE_COLUMNS = {"client_ip_hash", "cache_key", "owner_id"}  # never sent to the browser
 POLL_SECONDS = 1.0
 PING_SECONDS = 15
 
@@ -73,15 +82,25 @@ def _active_investigations() -> int:
 
 
 async def recover_on_startup(app: FastAPI) -> None:
-    """'running'/'queued' left by a dead process → 'interrupted' (the UI offers Resume); 'waiting_ci' →
-    resume polling from the last checkpoint; 'awaiting_approval' needs nothing: it waits for the user."""
-    for inv in await repo.list_investigations_by_status(["queued", "running"]):
-        await repo.append_event(inv["id"], "interrupted", {"message": RESTART_MESSAGE})
-        await repo.set_status(inv["id"], "interrupted", error=RESTART_MESSAGE)
-    for inv in await repo.list_investigations_by_status(["waiting_ci"]):
-        if inv["id"] not in _tasks:
-            _start(inv["id"], resume_investigation(inv["id"], app.state.deps_provider, app.state.checkpointer),
-                   "action")
+    """Take over what no live process runs any more (see recover_if_stale). An investigation another live process
+    is running (heartbeat younger than 60 s) is left alone; 'awaiting_approval' needs nothing: it waits for the user."""
+    for inv in await repo.list_investigations_by_status(list(TAKEOVER_STATUSES)):
+        await recover_if_stale(app, inv)
+
+
+async def recover_if_stale(app: FastAPI, inv: dict) -> bool:
+    """If no live process holds this investigation's lease (heartbeat older than 60 s, or released):
+    'queued'/'running' → 'interrupted' (the UI offers Resume); 'waiting_ci' → claim it and resume the CI polling
+    from the last checkpoint here. Both are atomic, so of several processes (or streams) only one acts.
+    True if something changed."""
+    if not inv.get("lease_stale") or inv["status"] not in TAKEOVER_STATUSES or inv["id"] in _tasks:
+        return False
+    if inv["status"] == "waiting_ci":
+        if await repo.claim_lease(inv["id"], lease.OWNER_ID, ["waiting_ci"]) is None:
+            return False
+        _start(inv["id"], resume_investigation(inv["id"], app.state.deps_provider, app.state.checkpointer), "action")
+        return True
+    return await repo.mark_interrupted(inv["id"], RESTART_MESSAGE)
 
 
 @asynccontextmanager
@@ -174,7 +193,8 @@ async def create_investigation(body: CreateInvestigation, request: Request, resp
             if cached:  # replay the diagnosis (zero LLM calls); the action stage runs fresh
                 inv = await repo.create_investigation(run_url, owner, repo_name, run_id, mode, cache_key=cache_key,
                                                       client_ip_hash=client,
-                                                      cached_from=cached["investigation_id"])
+                                                      cached_from=cached["investigation_id"],
+                                                      owner_id=lease.OWNER_ID)
                 await replay(inv["id"], cached["investigation_id"], cached["created_at"])
                 await repo.set_status(inv["id"], "running")
                 _start(inv["id"], run_investigation(inv["id"], request.app.state.deps_provider,
@@ -190,17 +210,19 @@ async def create_investigation(body: CreateInvestigation, request: Request, resp
         if active >= limits.max_concurrent_investigations:
             raise HTTPException(429, budget.BUSY_MESSAGE.format(n=active))
         inv = await repo.create_investigation(run_url, owner, repo_name, run_id, mode, cache_key=cache_key,
-                                              client_ip_hash=client)
+                                              client_ip_hash=client, owner_id=lease.OWNER_ID)
         _start(inv["id"], run_investigation(inv["id"], request.app.state.deps_provider,
                                             request.app.state.checkpointer), "investigation")
     return {"id": inv["id"], "mode": inv["mode"], "status": inv["status"], "cache_hit": False}
 
 
 @app.get("/investigations/{investigation_id}")
-async def get_investigation(investigation_id: uuid.UUID) -> dict:
+async def get_investigation(investigation_id: uuid.UUID, request: Request) -> dict:
     inv = await repo.get_investigation(investigation_id)
     if inv is None:
         raise HTTPException(status_code=404, detail="Investigation not found.")
+    if await recover_if_stale(request.app, inv):
+        inv = await repo.get_investigation(investigation_id) or inv
     return {k: v for k, v in inv.items() if k not in PRIVATE_COLUMNS}
 
 
@@ -216,6 +238,9 @@ async def cancel_investigation(investigation_id: uuid.UUID) -> dict:
         raise _already_finished(inv["status"])
 
     task = _tasks.get(investigation_id)
+    if (task is None or task.done()) and inv["status"] in TAKEOVER_STATUSES and not inv.get("lease_stale", True):
+        # another process's task can't be cancelled from here; marking it 'stopped' would be untrue
+        raise HTTPException(409, RUNNING_ELSEWHERE[:-1] + ", so it can't be stopped from here.")
     if task is not None and not task.done():
         request_stop(investigation_id)
         task.cancel()  # run_guarded records the 'stopped' event and status
@@ -278,6 +303,8 @@ async def _decide(investigation_id: uuid.UUID, action_id: str, decision: str, re
                 or action_id_of(action["kind"], action["payload"]) != action_id:
             raise HTTPException(409, STALE_ACTION)
         client = budget.ip_hash(budget.client_ip(request))
+        if not inv.get("lease_stale", True):  # waiting for approval holds no lease: someone else is acting on it
+            raise HTTPException(409, RUNNING_ELSEWHERE)
         if decision == "approve":
             limits = budget.BudgetLimits.from_settings(request.app.state.settings)
             now = datetime.now(UTC)
@@ -287,9 +314,14 @@ async def _decide(investigation_id: uuid.UUID, action_id: str, decision: str, re
             if await repo.count_approved_actions_since(now - timedelta(days=1), client) >= \
                     limits.max_actions_per_ip_per_day:
                 raise HTTPException(429, budget.ACTIONS_IP_MESSAGE.format(n=limits.max_actions_per_ip_per_day))
+        # The graph resumes in this process: take the lease first, atomically (another process may be deciding too).
+        if await repo.claim_lease(investigation_id, lease.OWNER_ID, ["awaiting_approval"]) is None:
+            inv = await repo.get_investigation(investigation_id)
+            raise HTTPException(409, STALE_ACTION if inv["status"] != "awaiting_approval" else RUNNING_ELSEWHERE)
         decided = await repo.decide_action(investigation_id, action_id,
                                            "approved" if decision == "approve" else "rejected", client)
         if decided is None:
+            await repo.release_lease(investigation_id, lease.OWNER_ID)
             raise HTTPException(409, STALE_ACTION)
         await repo.set_status(investigation_id, "running")
         answer = {"decision": decision, "action_id": action_id, "reason": reason or None}
@@ -301,19 +333,29 @@ async def _decide(investigation_id: uuid.UUID, action_id: str, decision: str, re
 
 @app.post("/investigations/{investigation_id}/resume")
 async def resume(investigation_id: uuid.UUID, request: Request) -> dict:
-    """Continue an interrupted investigation from its last LangGraph checkpoint."""
+    """Continue an interrupted investigation from its last LangGraph checkpoint. The lease is claimed with the same
+    atomic update as any takeover: 409 "still running elsewhere" while another process's heartbeat is alive."""
     async with _admission_lock:
         inv = await repo.get_investigation(investigation_id)
         if inv is None:
             raise HTTPException(404, "Investigation not found.")
+        if inv["status"] in TAKEOVER_STATUSES and not inv.get("lease_stale", True):
+            raise HTTPException(409, RUNNING_ELSEWHERE)
         if inv["status"] != "interrupted":
             raise HTTPException(409, f"Only an interrupted investigation can be resumed (status: {inv['status']}).")
         limits = budget.BudgetLimits.from_settings(request.app.state.settings)
         active = _active_investigations()
         if active >= limits.max_concurrent_investigations:
             raise HTTPException(429, budget.BUSY_MESSAGE.format(n=active))
+        # interrupted → running and the lease to this process, in one statement: of two clicks (or two
+        # processes) only one gets the row.
+        if await repo.claim_lease(investigation_id, lease.OWNER_ID, ["interrupted"], new_status="running") is None:
+            inv = await repo.get_investigation(investigation_id)
+            if inv["status"] != "interrupted":
+                raise HTTPException(409, RUNNING_ELSEWHERE if inv["status"] in TAKEOVER_STATUSES else
+                                    f"Only an interrupted investigation can be resumed (status: {inv['status']}).")
+            raise HTTPException(409, RUNNING_ELSEWHERE)
         await repo.append_event(investigation_id, "resumed", {"message": "Resumed from the last checkpoint."})
-        await repo.set_status(investigation_id, "running")
         _start(investigation_id, resume_investigation(investigation_id, request.app.state.deps_provider,
                                                       request.app.state.checkpointer), "investigation")
     return {"id": investigation_id, "status": "running"}
@@ -349,6 +391,8 @@ async def event_stream(investigation_id: uuid.UUID, last_seq: int):
         # Status first, then events: the ingest appends its final event before it
         # sets a final status, so a closing status here means nothing is left unread.
         inv = await repo.get_investigation(investigation_id)
+        if inv is not None and await recover_if_stale(app, inv):  # its process died: interrupted, or CI resumed
+            inv = await repo.get_investigation(investigation_id)
         for event in await repo.list_events_after(investigation_id, last_seq):
             last_seq = event["seq"]
             envelope = {"seq": event["seq"], "type": event["type"], "payload": event["payload"],

@@ -23,6 +23,7 @@ import {
   str,
   strList,
   usageLine,
+  withoutModelMarks,
   type Classification,
   type InvestigationEvent,
   type RuleCheck,
@@ -207,7 +208,7 @@ function AgentStepContent({ event }: RowProps) {
 
 function ToolResultContent({ event }: RowProps) {
   const p = event.payload;
-  const payload = str(p.payload);
+  const payload = str(p.payload) ? withoutModelMarks(str(p.payload) as string) : null;
   const ok = p.ok !== false;
   return (
     <div className="flex flex-col gap-2">
@@ -220,14 +221,14 @@ function ToolResultContent({ event }: RowProps) {
         ) : null}
         <span className={`min-w-0 [overflow-wrap:anywhere] ${ok ? "text-ink" : "text-warn"}`}>
           {ok ? "" : "Tool error: "}
-          {str(p.summary) ?? ""}
+          {withoutModelMarks(str(p.summary) ?? "")}
         </span>
       </p>
       {payload ? (
         <details className="group rounded-sm border border-rule bg-sunken">
           <summary className="flex items-center gap-2 px-3 py-1.5 text-sm text-ink-2 select-none hover:text-ink [&::-webkit-details-marker]:hidden">
             <ChevronIcon />
-            Payload
+            {p.payload_shortened === true ? "Payload (first 2,000 characters)" : "Payload"}
           </summary>
           <pre className="max-h-80 overflow-auto border-t border-rule px-3 py-2 font-mono text-mono-sm whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">
             {payload}

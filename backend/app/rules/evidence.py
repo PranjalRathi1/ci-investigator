@@ -53,7 +53,8 @@ RECOMMENDED_ACTIONS = {
     "regression": "fix",
     "flaky": "rerun",
     "suspected_flaky": "rerun",
-    "environment": "none (explain the setup problem)",
+    # replaced by the setup diagnosis' exact instruction when there is one (see judge)
+    "environment": "Fix the setup step that failed (its error is in the log), then run the checks again.",
     "insufficient_evidence": "human review",
 }
 FLAKY_RATE_MIN, FLAKY_RATE_MAX = 0.05, 0.60
@@ -496,18 +497,25 @@ def setup_diagnosis(facts: SubjectFacts) -> tuple[SetupFix | None, list[RuleChec
     if not pip and file is None:
         return None, checks
 
-    tail = f" ({available})" if pip and available else ""
-    if pip and requested and requested.startswith("==") and file and line and package.lower() in line.lower():
-        text = f"{file} pins {package}{requested}, which doesn't exist{tail}. Change the pin."
-    elif pip and requested and file and line and package.lower() in line.lower():
-        text = f"{file} requires {package}{requested}, which no available version satisfies{tail}. Change it."
-    elif pip and requested and requested.startswith("=="):
-        text = f"{package}{requested} doesn't exist{tail}. Change the pin where it is set."
+    # Told directly, as an instruction: what to change, where, and to what (never "explain the problem").
+    latest = f" (latest: {pip[2]})" if pip and pip[2] else ""
+    none_exists = bool(pip and pip[3] and not pip[2])  # pip listed the versions, and there are none
+    in_file = bool(pip and requested and file and line and package.lower() in line.lower())
+    pinned = bool(pip and requested and requested.startswith("=="))
+    if none_exists:
+        text = f"Remove {package} from {file} or fix its name: no version of it exists." if in_file else \
+            f"Remove the {package} requirement or fix its name: no version of it exists."
+    elif in_file and pinned:
+        text = f"Change the {package} pin in {file} to a version that exists{latest}."
+    elif in_file:
+        text = f"Change the {package} requirement in {file} ({package}{requested}) to one an existing version meets{latest}."
+    elif pinned:
+        text = f"Change the {package} pin ({package}{requested}) to a version that exists{latest}."
     elif pip:
-        text = f"pip could not find {package}{requested or ''}{tail}. Change the requirement where it is set."
+        text = f"Change the {package} requirement to a version that exists{latest}."
     else:
-        text = (f"{file} changed" + (f" in {commit['sha'][:7]}" + (f" ({title})" if title else "") if commit else "")
-                + (f": {line}" if line else "") + ". Check that change first.")
+        text = (f"Undo or correct the change to {file}" + (f" ({line})" if line else "")
+                + (f" from {commit['sha'][:7]}" + (f" “{title}”" if title else "") if commit else "") + ".")
     fix = SetupFix(file=file, line=line, commit_sha=commit["sha"] if commit else None, commit_title=title,
                    compared_with=compared_with, package=package, requested=pip[1] if pip else None,
                    latest=pip[2] if pip else None, recommendation=text)
@@ -821,6 +829,8 @@ def decide(facts: SubjectFacts, proposal: TestDiagnosis | None, *, owner: str, r
         _attach_suspects(finding, proposal, basis, owner=owner, repo=repo, head_sha=head_sha)
     if final == "environment":
         finding.setup_fix = setup
+        if setup is not None:  # tell the user exactly what to change
+            finding.recommended_action = setup.recommendation
     return finding
 
 

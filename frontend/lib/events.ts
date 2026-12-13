@@ -501,6 +501,12 @@ export const CLASSIFICATION_DISPLAY: Record<Classification, { label: string; ton
 };
 
 /** The recommended action as text (the Action section below the cards offers the buttons). */
+/** The backend cuts text for the model's input with "...[truncated: N more characters]". That mark is for the model
+ * only; events stored before it was kept out of the UI may still carry it, so it is removed from anything shown. */
+export function withoutModelMarks(text: string): string {
+  return text.replace(/\n?\.\.\.\[truncated: \d+ more characters\]/g, "");
+}
+
 export function actionText(action: string): string {
   switch (action) {
     case "fix":

@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 
+from app.agent import lease
 from app.config import ConfigError, get_settings
 from app.db import repo
 from app.github.client import GitHubClient, GitHubError, parse_run_url
@@ -37,9 +38,6 @@ EXCERPT_MAX_LINES = 200
 
 STOPPED_MESSAGE = "Stopped by the user."
 INTERRUPTED_MESSAGE = "The server stopped before the investigation finished."
-# A shutdown leaves these as they are: waiting for CI is resumed at the next startup, and an investigation
-# waiting for approval has no running task.
-RESUMABLE_ON_STARTUP = ("waiting_ci", "awaiting_approval")
 
 # Investigations whose task is being cancelled because the user pressed Stop (as
 # opposed to a server shutdown). Set by request_stop() just before task.cancel().
@@ -78,9 +76,8 @@ async def run_guarded(investigation_id: uuid.UUID, work: Callable[[], Awaitable[
         # Never leave the status on 'running': record why we stopped, then re-raise.
         if investigation_id in _stop_requested:
             await _finish_quietly(investigation_id, "stopped", "stopped", STOPPED_MESSAGE, error=None)
-        elif await _status_quietly(investigation_id) not in RESUMABLE_ON_STARTUP:  # server shutting down
-            await _finish_quietly(investigation_id, "interrupted", "interrupted", INTERRUPTED_MESSAGE)
-        # waiting_ci stays as it is: the next startup resumes polling from the last checkpoint
+        else:  # server shutting down, or the lease was taken over by another process
+            await _interrupt_quietly(investigation_id)
         raise
     except Exception as exc:
         cause = _unwrap(exc)
@@ -199,11 +196,15 @@ async def ingest_run(investigation_id: uuid.UUID,
 _KEEP_MESSAGE = object()
 
 
-async def _status_quietly(investigation_id: uuid.UUID) -> str | None:
+async def _interrupt_quietly(investigation_id: uuid.UUID) -> None:
+    """queued/running → 'interrupted' and the lease released, in one step, only while this process holds the
+    lease (or nobody does): a process whose lease was taken over never overwrites the new owner's status.
+    waiting_ci and awaiting_approval stay as they are: the next owner resumes the CI polling, and an approval
+    has no running task."""
     try:
-        return ((await repo.get_investigation(investigation_id)) or {}).get("status")
+        await repo.mark_interrupted(investigation_id, INTERRUPTED_MESSAGE, owner_id=lease.OWNER_ID)
     except Exception:
-        return None
+        log.exception("could not record interrupted for investigation %s", investigation_id)
 
 
 async def _finish_quietly(investigation_id: uuid.UUID, status: str, event_type: str, message: str,

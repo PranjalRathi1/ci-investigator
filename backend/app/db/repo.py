@@ -13,10 +13,17 @@ MODES = ("read_only", "actionable")
 STATUSES = ("queued", "running", "awaiting_approval", "waiting_ci",
             "completed", "failed", "stopped", "interrupted")
 
+# Lease (see app/agent/lease.py): an investigation is "running elsewhere" while its heartbeat is younger than this.
+LEASE_STALE_SECONDS = 60
+# The lease is free: released (NULL), never held, or its owner stopped refreshing it. Evaluated by Postgres, on the
+# database clock, so the clocks of the competing processes don't matter.
+_LEASE_FREE = f"(heartbeat_at IS NULL OR heartbeat_at < now() - interval '{LEASE_STALE_SECONDS} seconds')"
+
 
 async def create_investigation(run_url: str, owner: str, repo: str, run_id: int, mode: str, *,
                                cache_key: str | None = None, client_ip_hash: str | None = None,
-                               cached_from: uuid.UUID | None = None) -> dict[str, Any]:
+                               cached_from: uuid.UUID | None = None, owner_id: str | None = None) -> dict[str, Any]:
+    """With ``owner_id`` the new row is leased to that process from the start (heartbeat now)."""
     if mode not in MODES:
         raise ValueError(f"Unknown mode: {mode!r}")
     async with get_pool().connection() as conn:
@@ -24,11 +31,13 @@ async def create_investigation(run_url: str, owner: str, repo: str, run_id: int,
         await cur.execute(
             """
             INSERT INTO investigations (id, run_url, owner, repo, run_id, mode, status,
-                                        cache_key, client_ip_hash, cached_from)
-            VALUES (%s, %s, %s, %s, %s, %s, 'queued', %s, %s, %s)
+                                        cache_key, client_ip_hash, cached_from, owner_id, heartbeat_at)
+            VALUES (%s, %s, %s, %s, %s, %s, 'queued', %s, %s, %s, %s,
+                    CASE WHEN %s::text IS NULL THEN NULL ELSE now() END)
             RETURNING *
             """,
-            (uuid.uuid4(), run_url, owner, repo, run_id, mode, cache_key, client_ip_hash, cached_from),
+            (uuid.uuid4(), run_url, owner, repo, run_id, mode, cache_key, client_ip_hash, cached_from,
+             owner_id, owner_id),
         )
         return await cur.fetchone()
 
@@ -85,9 +94,11 @@ async def list_events_after(investigation_id: uuid.UUID, after_seq: int) -> list
 
 
 async def get_investigation(investigation_id: uuid.UUID) -> dict[str, Any] | None:
+    """The row, plus ``lease_stale``: True when no live process holds its lease."""
     async with get_pool().connection() as conn:
         cur = conn.cursor(row_factory=dict_row)
-        await cur.execute("SELECT * FROM investigations WHERE id = %s", (investigation_id,))
+        await cur.execute(f"SELECT *, {_LEASE_FREE} AS lease_stale FROM investigations WHERE id = %s",
+                          (investigation_id,))
         return await cur.fetchone()
 
 
@@ -152,10 +163,10 @@ async def count_investigations_since(client_ip_hash: str, since: datetime) -> in
 
 async def find_inflight(cache_key: str) -> uuid.UUID | None:
     async with get_pool().connection() as conn:
-        cur = await conn.execute(
-            """
+        cur = await conn.execute(  # only one a live process is running (a dead one would never finish)
+            f"""
             SELECT id FROM investigations
-            WHERE cache_key = %s AND status IN ('queued', 'running') AND cached_from IS NULL
+            WHERE cache_key = %s AND status IN ('queued', 'running') AND cached_from IS NULL AND NOT {_LEASE_FREE}
             ORDER BY created_at DESC LIMIT 1
             """,
             (cache_key,),
@@ -290,5 +301,84 @@ async def count_approved_actions_since(since: datetime, approver_ip_hash: str | 
 async def list_investigations_by_status(statuses: list[str]) -> list[dict[str, Any]]:
     async with get_pool().connection() as conn:
         cur = conn.cursor(row_factory=dict_row)
-        await cur.execute("SELECT * FROM investigations WHERE status = ANY(%s) ORDER BY created_at", (statuses,))
+        await cur.execute(f"SELECT *, {_LEASE_FREE} AS lease_stale FROM investigations "
+                          "WHERE status = ANY(%s) ORDER BY created_at", (statuses,))
         return await cur.fetchall()
+
+
+# ---------------------------------------------------------------- lease (one process runs an investigation)
+
+async def claim_lease(investigation_id: uuid.UUID, owner_id: str, statuses: list[str] | None = None,
+                      new_status: str | None = None) -> dict[str, Any] | None:
+    """Take the lease, atomically, only if it is free (heartbeat NULL or older than LEASE_STALE_SECONDS) and the
+    status is one of ``statuses`` (any status if None); optionally set ``new_status`` in the same statement.
+    The updated row, or None when another live process holds it (or the status doesn't match). Two processes
+    racing for one row: Postgres re-checks the WHERE after the first one's update, so only one gets a row."""
+    if new_status is not None and new_status not in STATUSES:
+        raise ValueError(f"Unknown status: {new_status!r}")
+    async with get_pool().connection() as conn:
+        cur = conn.cursor(row_factory=dict_row)
+        await cur.execute(
+            f"""
+            UPDATE investigations
+               SET owner_id = %s, heartbeat_at = now(), status = COALESCE(%s, status), updated_at = now()
+             WHERE id = %s AND {_LEASE_FREE} AND (%s::text[] IS NULL OR status = ANY(%s::text[]))
+            RETURNING *, false AS lease_stale
+            """,
+            (owner_id, new_status, investigation_id, statuses, statuses),
+        )
+        return await cur.fetchone()
+
+
+async def heartbeat(investigation_id: uuid.UUID, owner_id: str) -> bool:
+    """Refresh the lease. False when this process no longer holds it (another one took it over)."""
+    async with get_pool().connection() as conn:
+        cur = await conn.execute(
+            "UPDATE investigations SET heartbeat_at = now() WHERE id = %s AND owner_id = %s RETURNING 1",
+            (investigation_id, owner_id),
+        )
+        return await cur.fetchone() is not None
+
+
+async def release_lease(investigation_id: uuid.UUID, owner_id: str) -> None:
+    """Give the lease up (only if this process still holds it): the investigation is free to take at once."""
+    async with get_pool().connection() as conn:
+        await conn.execute(
+            "UPDATE investigations SET owner_id = NULL, heartbeat_at = NULL WHERE id = %s AND owner_id = %s",
+            (investigation_id, owner_id),
+        )
+
+
+async def mark_interrupted(investigation_id: uuid.UUID, message: str, owner_id: str | None = None) -> bool:
+    """queued/running → 'interrupted' with an "interrupted" event, and the lease released, in one transaction:
+    only when the lease is free, or held by ``owner_id`` (the owner giving it up as it shuts down). So an
+    investigation another live process runs is never marked interrupted, and 'interrupted' always means that
+    nobody holds it. False when nothing was changed."""
+    async with get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await conn.execute(
+                f"""
+                SELECT 1 FROM investigations
+                 WHERE id = %s AND status IN ('queued', 'running') AND ({_LEASE_FREE} OR owner_id = %s)
+                 FOR UPDATE
+                """,
+                (investigation_id, owner_id),
+            )
+            if await cur.fetchone() is None:
+                return False
+            await conn.execute(
+                """
+                INSERT INTO events (investigation_id, seq, type, payload)
+                SELECT %s, COALESCE(MAX(seq), 0) + 1, 'interrupted', %s FROM events WHERE investigation_id = %s
+                """,
+                (investigation_id, Jsonb({"message": message}), investigation_id),
+            )
+            await conn.execute(
+                """
+                UPDATE investigations SET status = 'interrupted', error = %s, owner_id = NULL, heartbeat_at = NULL,
+                                          updated_at = now()
+                 WHERE id = %s
+                """,
+                (message, investigation_id),
+            )
+            return True

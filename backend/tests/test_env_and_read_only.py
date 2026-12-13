@@ -54,8 +54,10 @@ def test_env_failure_names_the_pin_the_commit_and_the_latest_version_and_offers_
     (finding,) = report["findings"]
     assert (finding["test_id"], finding["classification"]) == (ENV_JOB_SUBJECT, "environment")
     setup = finding["setup_fix"]
-    assert setup["recommendation"] == ("requirements.txt pins pytest==99.0.0, which doesn't exist (the latest "
-                                       "available is 9.2.0). Change the pin.")
+    direct = "Change the pytest pin in requirements.txt to a version that exists (latest: 9.2.0)."
+    assert setup["recommendation"] == direct
+    # the recommended action and the plain "What to do" tell the user exactly that, not "explain the problem"
+    assert finding["recommended_action"] == direct and finding["plain_summary"]["what_to_do"] == direct
     assert (setup["file"], setup["line"], setup["commit_sha"], setup["commit_title"]) == (
         "requirements.txt", "pytest==99.0.0", ENV_SHA, "build: bump pytest")
     assert (setup["package"], setup["requested"], setup["latest"]) == ("pytest", "==99.0.0", "9.2.0")
@@ -72,12 +74,12 @@ def test_env_failure_names_the_pin_the_commit_and_the_latest_version_and_offers_
                                  "compared_with": "compared with main (this branch has no passing run)"}
     # a recommendation only: environment failures never get an automatic fix
     proposed = payload(store, inv_id, "actions_proposed")
-    assert proposed["kind"] is None and "requirements.txt pins pytest==99.0.0" in " ".join(proposed["human_check"])
+    assert proposed["kind"] is None and direct in " ".join(proposed["human_check"])
     assert "fix_generated" not in store.types(inv_id) and "approval_requested" not in store.types(inv_id)
     assert h.fake.writes == [] and outcome(store, inv_id)["outcome"] == "handed_over"
     # the summary call gets the recommendation as a fact, so plain text may quote its values
     summary_input = [p for p, c in zip(h.script.prompts, h.script.calls) if c["role"] == "summary"][0][-1].content
-    assert "requirements.txt pins pytest==99.0.0" in summary_input
+    assert direct in summary_input and "explain the setup problem" not in summary_input
 
 
 def test_compare_commits_falls_back_to_the_default_branch_only_without_a_green_run(store):
@@ -100,8 +102,8 @@ def test_without_a_dependency_change_the_pip_error_alone_still_names_the_values(
             return await h.investigate(store, run_url=ENV_RUN_URL)
     inv_id = run(scenario())
     (finding,) = payload(store, inv_id, "report")["findings"]
-    assert finding["setup_fix"]["recommendation"] == ("pytest==99.0.0 doesn't exist (the latest available is 9.2.0). "
-                                                      "Change the pin where it is set.")
+    assert finding["setup_fix"]["recommendation"] == ("Change the pytest pin (pytest==99.0.0) to a version that "
+                                                      "exists (latest: 9.2.0).")
     assert finding["setup_fix"]["file"] is None and finding["setup_fix"]["commit_sha"] is None
 
 

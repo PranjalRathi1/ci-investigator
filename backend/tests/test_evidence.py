@@ -265,7 +265,8 @@ def test_install_step_failure_is_environment_whatever_the_llm_says():
                     failed_before_tests=True, tests_ran=False, history=None, compare=None),
               proposal("regression", "shop/cart.py", SHA3, test_id="job test (3.13): Install"))
     assert (f.classification, f.confidence) == ("environment", "high")
-    assert f.recommended_action == "none (explain the setup problem)"
+    # no setup diagnosis here (no pip error, no diff): still an instruction, never "explain the setup problem"
+    assert f.recommended_action == "Fix the setup step that failed (its error is in the log), then run the checks again."
     assert "setup/install" in f.adjusted_reason
 
 

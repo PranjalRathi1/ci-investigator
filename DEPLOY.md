@@ -103,4 +103,5 @@ Saving an environment variable on Render offers **Save, rebuild, and deploy**; u
 ## Notes
 
 - A running investigation is cancelled when Render restarts or sleeps the instance; it is recorded as `interrupted`, never left on `running`.
+- A local server and Render may share the database: each investigation is leased to the process running it (heartbeat every 10 s), and another process takes it over only after 60 s without a heartbeat. See NOTES.md, "two server processes ran the same investigation".
 - Never commit tokens or the database URL. They live only in the Render and Vercel dashboards and in the local, gitignored `backend/.env`.

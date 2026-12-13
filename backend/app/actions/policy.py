@@ -84,10 +84,11 @@ def propose(findings: list[dict], mode: str) -> dict:
 def _human_check(finding: dict) -> str:
     if finding["classification"] == "environment":
         if (finding.get("setup_fix") or {}).get("recommendation"):
-            return f"{finding['test_id']}: check the setup, not the code. {finding['setup_fix']['recommendation']}"
+            return f"{finding['test_id']}: a setup problem, not a code problem. {finding['setup_fix']['recommendation']}"
         failed = next((c["detail"] for c in finding.get("rule_checks") or [] if c["rule"].startswith("environment.")
                        and c["passed"]), "the setup step failed")
-        return f"{finding['test_id']}: check the setup, not the code ({failed})"
+        return (f"{finding['test_id']}: a setup problem, not a code problem ({failed}). Fix that setup step, then "
+                "run the checks again.")
     return f"{finding['test_id']}: the evidence does not settle it; a person should review the log and history"
 
 

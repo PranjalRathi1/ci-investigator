@@ -53,6 +53,7 @@ from app.agent.prompts import (
     context_message,
     summary_message,
     truncate,
+    without_model_marks,
 )
 from app.agent.schemas import Diagnosis, Finding, Report, TestDiagnosis, Usage
 from app.agent.version import AGENT_VERSION
@@ -65,8 +66,7 @@ from app.pipeline.ingest import ingest_run
 from app.rules.evidence import EvidenceSource, Gathering, decide
 
 MAX_SUBJECTS = 8  # failing tests analysed per investigation (each one costs history lookups)
-UI_PAYLOAD_MAX_CHARS = 2000
-UI_SUMMARY_MAX_CHARS = 300
+UI_PAYLOAD_MAX_CHARS = 2000  # the raw payload behind "Payload" in a timeline row (the summary line is never cut)
 SUMMARY_MAX_WORDS = 120
 SUMMARY_PROMPT_CHARS_ESTIMATE = 3000 + plain.PROJECT_CONTEXT_MAX_CHARS
 DUPLICATE_CALL_TEXT = "(already retrieved above)"
@@ -198,10 +198,11 @@ def _parse_tool_text(text: str) -> tuple[dict, str | None]:
 
 
 def summarize_result(tool: str, payload: dict) -> str:
-    """One line for the timeline (≤300 chars)."""
+    """The human summary of a tool result for the timeline: shown in full, never cut, and without the
+    "...[truncated: N more characters]" marks that only the model's input carries."""
     if "error" in payload:
         err = payload["error"]
-        return truncate(f"{err.get('code', 'error')}: {err.get('message', '')}", UI_SUMMARY_MAX_CHARS)
+        return without_model_marks(f"{err.get('code', 'error')}: {err.get('message', '')}")
     data = payload.get("data") or {}
     if tool == "get_failed_run_summary":
         tests = data.get("failing_tests") or []
@@ -233,7 +234,7 @@ def summarize_result(tool: str, payload: dict) -> str:
                 f"{len(data.get('same_sha_pass_and_fail') or [])}")
     else:
         text = "ok"
-    return truncate(text, UI_SUMMARY_MAX_CHARS)
+    return without_model_marks(text)
 
 
 def progress_facts(tool: str, payload: dict) -> dict:
@@ -256,8 +257,13 @@ def progress_facts(tool: str, payload: dict) -> dict:
     return {}
 
 
-def _ui_payload(payload: dict) -> str:
-    return truncate(json.dumps(payload, ensure_ascii=False, indent=1), UI_PAYLOAD_MAX_CHARS)
+def ui_result(tool: str, payload: dict) -> dict:
+    """The tool_result event's UI fields: the full summary, the progress facts and the raw payload. A long
+    payload is cut at UI_PAYLOAD_MAX_CHARS with ``payload_shortened`` set, never with the model's mark."""
+    text = without_model_marks(json.dumps(payload, ensure_ascii=False, indent=1))
+    shortened = len(text) > UI_PAYLOAD_MAX_CHARS
+    return {"summary": summarize_result(tool, payload), "facts": progress_facts(tool, payload),
+            "payload": text[:UI_PAYLOAD_MAX_CHARS] if shortened else text, "payload_shortened": shortened}
 
 
 def _cap_words(text: str, limit: int) -> str:
@@ -271,8 +277,9 @@ def report_facts(findings: list[dict], budget_limited: bool) -> dict:
     rows = []
     for n, f in enumerate(findings, 1):
         row = {"n": n, **{k: f.get(k) for k in keys}}
-        if (f.get("setup_fix") or {}).get("recommendation"):
-            row["setup_problem"] = f["setup_fix"]["recommendation"]
+        setup = f.get("setup_fix") or {}
+        if setup.get("recommendation") and setup["recommendation"] != row["recommended_action"]:
+            row["setup_problem"] = setup["recommendation"]
         rows.append(row)
     return {"findings": rows, "budget_limited": budget_limited}
 
@@ -398,9 +405,7 @@ def build_graph(deps: AgentDeps, checkpointer: Any = None):
             results.append({"tool": name, "args": args, "payload": payload, "ok": ok,
                             "cache_hit": flag == "hit", "source": "agent"})
             await emit(state, "tool_result", {"tool": name, "ok": ok, "cache_hit": flag == "hit",
-                                              "summary": summarize_result(name, payload),
-                                              "facts": progress_facts(name, payload),
-                                              "payload": _ui_payload(payload)})
+                                              **ui_result(name, payload)})
         update: dict = {"messages": messages, "tool_results": results, "usage": usage}
         if limit_hit:
             stop = f"Tool-call limit reached ({limits.max_tool_calls_per_investigation})."
@@ -461,9 +466,7 @@ def build_graph(deps: AgentDeps, checkpointer: Any = None):
                                          "cache_hit": hit, "source": "verifier"})
                 usage["verifier_tool_calls"] += 1
                 await emit(state, "tool_result", {"tool": tool, "ok": not is_error, "cache_hit": hit,
-                                                  "by": "verifier", "summary": summarize_result(tool, payload),
-                                                  "facts": progress_facts(tool, payload),
-                                                  "payload": _ui_payload(payload)})
+                                                  "by": "verifier", **ui_result(tool, payload)})
                 return None if is_error else payload
 
             source = EvidenceSource(facts["owner"], facts["repo"], list(state.get("tool_results") or []), fetch)

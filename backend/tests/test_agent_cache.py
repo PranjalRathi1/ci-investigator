@@ -84,13 +84,25 @@ def test_a_new_run_on_the_branch_changes_the_key_and_recomputes(main, store, api
 
 def test_inflight_duplicate_returns_the_running_investigation(main, store, api):
     key, _ = run(compute_cache_key(lambda: api.fake, OWNER, REPO, RUN_18, None, "", AGENT_VERSION))
-    running = run(store.create_investigation("u", OWNER, REPO, RUN_18, "read_only", cache_key=key))
+    running = run(store.create_investigation("u", OWNER, REPO, RUN_18, "read_only", cache_key=key,
+                                             owner_id="another-process"))  # its heartbeat is live
     run(store.set_status(running["id"], "running"))
 
     response = run(post(main))
     assert response.status_code == 200
     assert response.json()["id"] == str(running["id"]) and response.json()["deduplicated"] is True
     assert len(store.investigations) == 1 and api.script.calls == []
+
+
+def test_inflight_with_a_dead_owner_is_not_joined(main, store, api):
+    """A 'running' row whose process stopped heartbeating would never finish: start a new investigation."""
+    key, _ = run(compute_cache_key(lambda: api.fake, OWNER, REPO, RUN_18, None, "", AGENT_VERSION))
+    dead = run(store.create_investigation("u", OWNER, REPO, RUN_18, "read_only", cache_key=key))
+    run(store.set_status(dead["id"], "running"))
+    store.lease(dead["id"], "a-dead-process", age_seconds=61)
+
+    response = post_and_finish(main, api)
+    assert response.status_code == 201 and response.json()["id"] != str(dead["id"])
 
 
 def test_cache_key_parts():

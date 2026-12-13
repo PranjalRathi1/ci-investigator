@@ -509,3 +509,27 @@ def test_the_rebuilt_flaky_line_goes_through_the_graph(store):
                              "what_to_do": "Run the tests again.", "source": "template"}
     assert texts[DEMO_CART]["source"] == "llm"
     assert "Code under test: send_order_confirmation in shop/notifications.py" in summary_input(h)
+
+
+# ---------------------------------------------------------------- environment: "What to do" is the exact instruction
+
+ENV_FINDING = {"test_id": "job test (3.13): Install", "classification": "environment",
+               "setup_fix": {"recommendation": "Change the pytest pin in requirements.txt to a version that exists "
+                                               "(latest: 9.2.0)."}}
+
+
+@pytest.mark.parametrize("what_to_do", [
+    "Explain the setup problem to the team.",
+    "The report also says to change the version.",
+    "Change the version in requirements.txt to one that exists.",
+])
+def test_environment_what_to_do_is_the_setup_diagnosis_instruction(what_to_do):
+    text = f"[1] What broke: The tests never ran because a tool couldn't be installed. What to do: {what_to_do}"
+    (out,), notes = plain.plain_summaries([ENV_FINDING], text, "requirements.txt 9.2.0")
+    assert out["plain_summary"]["what_to_do"] == ENV_FINDING["setup_fix"]["recommendation"]
+    assert "exact instruction" in notes[-1]
+
+
+def test_environment_without_a_setup_diagnosis_still_gets_an_instruction():
+    (out,), _ = plain.plain_summaries([{"test_id": "job x", "classification": "environment"}], "", "")
+    assert out["plain_summary"]["what_to_do"].startswith("Fix the setup step that failed")

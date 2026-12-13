@@ -95,6 +95,11 @@ export function Story({
                     <span className="font-medium">Specifically:</span> {item.exactly}
                   </p>
                 ) : null}
+                {item.origin ? (
+                  <p className="mt-0.5">
+                    <span className="font-medium">Where it came from:</span> {item.origin}
+                  </p>
+                ) : null}
               </li>
             ))}
           </ul>

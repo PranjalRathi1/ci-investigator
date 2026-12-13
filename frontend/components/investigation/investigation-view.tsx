@@ -103,6 +103,9 @@ export function InvestigationScreen({
               </span>
             </Notice>
           ) : null}
+          {/* "interrupted" is only ever written once no live process holds the investigation's lease (its heartbeat
+              is over 60 s old, or its own process released it while shutting down), so Resume is only offered then.
+              The server checks again: 409 "still running elsewhere" while another process's heartbeat is alive. */}
           {status === "interrupted" && ended ? (
             <ResumeControl investigationId={investigation.id} onResumed={onReconnect} />
           ) : null}
@@ -176,17 +179,33 @@ export function InvestigationScreen({
   );
 }
 
-/** Resume: POST /resume continues the LangGraph thread from its last checkpoint; the stream is reopened. */
-function ResumeControl({ investigationId, onResumed }: { investigationId: string; onResumed: () => void }) {
+/** Resume: POST /resume continues the LangGraph thread from its last checkpoint; the stream is reopened.
+ * The button stays disabled from the click until this control goes away (the stream's "resumed" event ends the
+ * interrupted state), not just while the request is in flight, so a resume can't be sent twice. */
+export function ResumeControl({
+  investigationId,
+  onResumed,
+  initiallyResuming = false,
+}: {
+  investigationId: string;
+  onResumed: () => void;
+  /** for the render tests: the state after a click */
+  initiallyResuming?: boolean;
+}) {
   const [isPending, startTransition] = useTransition();
+  const [resumed, setResumed] = useState(initiallyResuming);
   const [problem, setProblem] = useState<string | null>(null);
+  const resuming = isPending || resumed;
   const resume = () => {
+    if (resuming) return;
     setProblem(null);
+    setResumed(true);
     startTransition(async () => {
       try {
         await resumeInvestigation(investigationId);
         onResumed();
       } catch (error) {
+        setResumed(false);
         setProblem(error instanceof ApiError ? error.message : "Couldn't resume the investigation.");
       }
     });
@@ -195,9 +214,9 @@ function ResumeControl({ investigationId, onResumed }: { investigationId: string
     <Notice tone="warn" role="status">
       <span className="flex flex-wrap items-center gap-3">
         The server stopped before this investigation finished.
-        <button type="button" onClick={resume} disabled={isPending} className={buttonSecondary}>
+        <button type="button" onClick={resume} disabled={resuming} aria-busy={resuming} className={buttonSecondary}>
           <RetryIcon />
-          {isPending ? "Resuming…" : "Resume from last checkpoint"}
+          {resuming ? "Resuming…" : "Resume from last checkpoint"}
         </button>
       </span>
       {problem ? (

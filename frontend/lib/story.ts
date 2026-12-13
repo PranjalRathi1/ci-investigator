@@ -127,6 +127,8 @@ export interface HappenedItem {
   whatToDo: string;
   /** an environment failure's exact recommendation (from the log and the diff), when the text lacks it */
   exactly: string | null;
+  /** where an environment failure came from: the change's title (no SHA in the plain view) */
+  origin: string | null;
 }
 
 export function whatHappened(cards: FindingCard[]): HappenedItem[] {
@@ -136,13 +138,9 @@ export function whatHappened(cards: FindingCard[]): HappenedItem[] {
     const said = `${card.plain.whatBroke} ${card.plain.whatToDo}`;
     // The exact setup problem (from the log and the diff), unless the text already names it.
     const named = fix?.package && fix.requested ? said.includes(`${fix.package}${fix.requested}`) : false;
-    let exactly = fix && !named && !said.includes(fix.recommendation) ? fix.recommendation : null;
-    // where the setup problem came from: the change's title (no SHA in the plain view)
-    if (fix?.commitTitle) {
-      const where = `It came in with the change “${fix.commitTitle}”${fix.comparedWith ? `, ${fix.comparedWith}` : ""}.`;
-      exactly = exactly ? `${exactly} ${where}` : where;
-    }
-    return [{ key: card.testId, name: humanTestName(card.testId), whatBroke: card.plain.whatBroke, whatToDo: card.plain.whatToDo, exactly }];
+    const exactly = fix && !named && !said.includes(fix.recommendation) ? fix.recommendation : null;
+    const origin = fix?.commitTitle ? `the change “${fix.commitTitle}”${fix.comparedWith ? `, ${fix.comparedWith}` : ""}.` : null;
+    return [{ key: card.testId, name: humanTestName(card.testId), whatBroke: card.plain.whatBroke, whatToDo: card.plain.whatToDo, exactly, origin }];
   });
 }
 
@@ -340,29 +338,44 @@ function verificationText(outcome: string, noise: boolean): string {
   }
 }
 
-/** The action stage as plain completed steps plus the current one, in order, from the events alone. */
+/** Which attempt an action-stage event belongs to: the fix attempt, else the action it is about. */
+function attemptOf(p: Record<string, unknown>): string {
+  if (typeof p.attempt === "number") return `attempt ${p.attempt}`;
+  return str(p.action_id) ?? (typeof p.run_attempt === "number" ? `run attempt ${p.run_attempt}` : "");
+}
+
+/** The action stage as plain completed steps plus the current one, in order, from the events alone.
+ * Each step is shown once per (stage, attempt): the same event written twice (a replay, or two server processes
+ * that both ran the investigation) never reads as a second fix or a second PR. */
 export function whatWeDid(events: InvestigationEvent[], cards: FindingCard[]): WhatWeDid {
   const done: DidStep[] = [];
   let current: string | null = null;
   let pendingKind: string | null = null;
   let pendingNoise = false;
-  let fixes = 0;
-  const add = (text: string, link: StoryLink | null = null) => done.push({ text, link });
+  const seen = new Set<string>();
+  const fixAttempts = new Set<string>();
+  const add = (text: string, link: StoryLink | null = null, stage: string | null = null) => {
+    if (stage !== null) {
+      if (seen.has(stage)) return;
+      seen.add(stage);
+    }
+    done.push({ text, link });
+  };
   for (const event of events) {
     const p = event.payload;
     switch (event.type) {
       case "actions_proposed": {
         const kind = str(p.kind);
         const classes = new Set(cards.map((c) => c.classification));
-        if (strList(p.no_patch).length > 0) add(NO_PATCH_FOR_LANGUAGE);
+        if (strList(p.no_patch).length > 0) add(NO_PATCH_FOR_LANGUAGE, null, "no_patch");
         if (kind === "fix_pr") current = "Preparing a fix…";
         else if (kind === "rerun_failed_jobs" && p.executable !== true)
-          add("We didn't re-run the checks: we don't have write access to this repository. Running them again yourself should pass.");
+          add("We didn't re-run the checks: we don't have write access to this repository. Running them again yourself should pass.", null, "proposed");
         else if (kind === null && strList(p.no_patch).length === 0) {
-          if (classes.has("environment")) add("We didn't change anything: this is a setup problem, not a code problem.");
+          if (classes.has("environment")) add("We didn't change anything: this is a setup problem, not a code problem.", null, "proposed");
           else if (classes.has("insufficient_evidence") || classes.has("suspected_flaky"))
-            add("We didn't change anything: the evidence isn't clear enough for an automatic fix.");
-          else if (cards.length > 0) add("We didn't change anything.");
+            add("We didn't change anything: the evidence isn't clear enough for an automatic fix.", null, "proposed");
+          else if (cards.length > 0) add("We didn't change anything.", null, "proposed");
         }
         break;
       }
@@ -370,12 +383,17 @@ export function whatWeDid(events: InvestigationEvent[], cards: FindingCard[]): W
         const files = strList(p.files);
         const diff = str(p.diff) ?? "";
         if (p.ok === true) {
-          fixes++;
-          const which = fixes > 1 ? `a second fix (${sizedFix(diff).slice(2)})` : sizedFix(diff);
+          const attempt = attemptOf(p);
+          // "a second fix" only for a fix of a later attempt, never for the same attempt's patch seen again
+          const second = fixAttempts.size > 0 && !fixAttempts.has(attempt);
+          fixAttempts.add(attempt);
+          const which = second ? `a second fix (${sizedFix(diff).slice(2)})` : sizedFix(diff);
           add(
             p.suggested_only === true
               ? `We prepared ${which} in ${codeArea(files)}, but didn't apply it.`
               : `We prepared ${which} in ${codeArea(files)}.`,
+            null,
+            `fix:${attempt}`,
           );
           current = null;
         } else {
@@ -395,7 +413,7 @@ export function whatWeDid(events: InvestigationEvent[], cards: FindingCard[]): W
         break;
       case "approval_decided":
         if (p.decision === "reject") {
-          add("You rejected it, so nothing was changed.");
+          add("You rejected it, so nothing was changed.", null, `rejected:${attemptOf(p)}`);
           current = null;
         } else {
           current = pendingKind === "fix_pr" ? "Opening a draft pull request…" : "Asking GitHub to run the checks again…";
@@ -404,8 +422,9 @@ export function whatWeDid(events: InvestigationEvent[], cards: FindingCard[]): W
       case "action_executed": {
         const url = str(p.pr_url);
         const number = typeof p.pr_number === "number" ? p.pr_number : null;
-        if (p.kind === "fix_pr") add(`We opened ${prLabel(number)} with the fix.`, url ? { label: number ? `PR #${number}` : "Draft PR", url } : null);
-        else add("We ran the checks again.", str(p.run_url) ? { label: "The run", url: str(p.run_url) as string } : null);
+        const stage = `executed:${str(p.kind) ?? ""}:${attemptOf(p)}`;
+        if (p.kind === "fix_pr") add(`We opened ${prLabel(number)} with the fix.`, url ? { label: number ? `PR #${number}` : "Draft PR", url } : null, stage);
+        else add("We ran the checks again.", str(p.run_url) ? { label: "The run", url: str(p.run_url) as string } : null, stage);
         current = "Waiting for GitHub's checks…";
         break;
       }
@@ -415,11 +434,15 @@ export function whatWeDid(events: InvestigationEvent[], cards: FindingCard[]): W
         break;
       }
       case "verification_result":
-        add(verificationText(str(p.outcome) ?? "", p.noise === true), str(p.run_url) ? { label: "Checks", url: str(p.run_url) as string } : null);
+        add(
+          verificationText(str(p.outcome) ?? "", p.noise === true),
+          str(p.run_url) ? { label: "Checks", url: str(p.run_url) as string } : null,
+          `verified:${str(p.kind) ?? ""}:${attemptOf(p)}`,
+        );
         current = null;
         break;
       case "handover":
-        add("We handed it over to a person.");
+        add("We handed it over to a person.", null, "handover");
         current = null;
         break;
       case "report":

@@ -46,7 +46,7 @@ TEMPLATES: dict[str, tuple[str, str]] = {
     "suspected_flaky": ("This check sometimes fails randomly even when nothing changed.",
                         "Running it again usually passes."),
     "environment": ("The code is fine; the setup failed (for example, a package couldn't be installed).",
-                    "Fix the setup, not the code."),
+                    "Fix the setup step that failed (its error is in the log), then run the checks again."),
     "insufficient_evidence": ("There isn't enough information to say what went wrong.",
                               "A person should take a look."),
 }
@@ -494,7 +494,9 @@ def plain_summaries(findings: list[dict], plain: str | None, model_input: str,
     """A plain_summary per finding: the model's text if it passes check_plain, else the template.
     Returns (findings with plain_summary, notes). When the model answered, every template replacement is noted
     with the rule that triggered it and the offending fragment. For a flaky test whose "What broke" is only the
-    raw assertion, that part is rebuilt from the evidence (flaky_line, else the template's)."""
+    raw assertion, that part is rebuilt from the evidence (flaky_line, else the template's). For an environment
+    failure with a setup diagnosis, "What to do" is always its exact instruction ("Change the pytest pin in
+    requirements.txt to a version that exists (latest: 9.2.0).")."""
     parsed = parse_plain(plain or "")
     out, notes = [], []
     for index, finding in enumerate(findings, 1):
@@ -521,6 +523,12 @@ def plain_summaries(findings: list[dict], plain: str | None, model_input: str,
         elif answered:
             notes.append(f"Plain text for {finding['test_id']} is the template (rule: no plain part in the AI's "
                          "answer).")
+        recommendation = (finding.get("setup_fix") or {}).get("recommendation")
+        if finding["classification"] == "environment" and recommendation and entry["what_to_do"] != recommendation:
+            # the setup diagnosis says exactly what to change: the reader gets that, not a paraphrase of it
+            entry = {**entry, "what_to_do": recommendation}
+            notes.append(f"Plain text for {finding['test_id']}: “What to do” is the setup diagnosis' exact "
+                         "instruction.")
         out.append({**finding, "plain_summary": entry})
     return out, notes
 

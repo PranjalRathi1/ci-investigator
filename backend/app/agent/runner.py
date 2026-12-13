@@ -17,6 +17,7 @@ from langgraph.types import Command
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from app.agent import lease
 from app.agent.budget import BudgetLimits, Prices, empty_usage
 from app.agent.graph import AgentDeps, build_graph
 from app.agent.llm import make_chat_model, openai_model_name
@@ -104,7 +105,10 @@ async def _run_graph(investigation_id: uuid.UUID, deps_provider: DepsProvider, c
             # the last finished step (an executed action is never forgotten).
             await graph.ainvoke(payload, config, durability="sync")
 
-    await run_guarded(investigation_id, work)
+    # The lease is held (heartbeat every 10 s) for exactly as long as the graph runs here, CI polling included.
+    async with lease.hold(investigation_id) as held:
+        if held:
+            await run_guarded(investigation_id, work)
 
 
 async def _hint(investigation_id: uuid.UUID) -> dict:
