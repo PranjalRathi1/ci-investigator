@@ -161,8 +161,8 @@ export function InvestigationScreen({
                     </div>
                   ) : (
                     <ol aria-label="Events">
-                      {rows.map((event) => (
-                        <TimelineRow key={event.seq} event={event} context={context} />
+                      {rows.map((event, index) => (
+                        <TimelineRow key={event.seq} event={event} context={context} number={index + 1} />
                       ))}
                     </ol>
                   )}

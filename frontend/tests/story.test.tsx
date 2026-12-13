@@ -339,3 +339,16 @@ beforeEach(() => {
 afterEach(() => {
   if (saved) Object.defineProperty(globalThis, "window", saved);
 });
+
+describe("timeline numbering", () => {
+  test("only the rows actually shown are numbered, #1..#N without gaps (merged summary deltas take no number)", () => {
+    for (const name of ["run18_read_only", "run18_noise_then_green", "env_failure"]) {
+      const f = fixture(name);
+      const html = page(f, f.events, "completed");
+      const numbers = [...html.matchAll(/tabular-nums">#(\d+)<\/span>/g)].map((m) => Number(m[1]));
+      assert.ok(numbers.length > 0, name);
+      assert.deepEqual(numbers, numbers.map((_, i) => i + 1), name);
+      if (f.events.some((e) => e.type === "report_delta")) assert.ok(numbers.length < f.events.length, name);
+    }
+  });
+});

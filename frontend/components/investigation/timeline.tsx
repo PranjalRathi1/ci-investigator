@@ -40,6 +40,11 @@ interface RowProps {
   context: RowContext;
 }
 
+interface TimelineRowProps extends RowProps {
+  /** The row's place among the rows actually shown (1..N): hidden events (merged summary deltas) take no number. */
+  number: number;
+}
+
 interface RowSpec {
   label: string;
   tone?: Tone;
@@ -665,18 +670,18 @@ export function eventLabel(type: string): string {
 
 // ---------------------------------------------------------------- rows
 
-export function TimelineRow({ event, context }: RowProps) {
+export function TimelineRow({ event, context, number }: TimelineRowProps) {
   const spec = specFor(event.type);
   const { tone, Content } = spec;
   const label = event.type === "tool_result" && event.payload.by === "verifier" ? "Verifier" : spec.label;
   const isError = event.type === "error";
   return (
-    // Fixed grid: a head line (seq, type, time) and the content below it, spanning the
+    // Fixed grid: a head line (number, type, time) and the content below it, spanning the
     // full width from the type column on. Every cell aligns to the top of the row.
     <li
       className={`grid grid-cols-[2.75rem_minmax(0,1fr)_auto] items-baseline gap-x-3 gap-y-2 border-t border-rule px-4 py-3 first:border-t-0 ${isError ? "bg-fail-bg" : ""}`}
     >
-      <span className="font-mono text-mono-sm text-ink-3 tabular-nums">#{String(event.seq).padStart(2, "0")}</span>
+      <span className="font-mono text-mono-sm text-ink-3 tabular-nums">#{String(number).padStart(2, "0")}</span>
       <span className={`legend inline-flex items-center gap-2 ${tone === "fail" ? "text-fail" : ""}`}>
         {tone ? <StatusLamp tone={tone} /> : null}
         {label}

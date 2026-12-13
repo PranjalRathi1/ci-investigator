@@ -257,7 +257,7 @@ def run18_findings() -> list[dict]:
     ]
 
 
-def run18_model_input(monkeypatch) -> str:
+def run18_model_input(monkeypatch, evidence: dict | None = None) -> str:
     """The summary call's input for the REAL run #18: the report's facts + the project context built from the
     recorded log excerpt and files (no README or repo description were recorded)."""
     data = json.loads(RUN18_FIXTURE.read_text(encoding="utf-8"))
@@ -278,7 +278,7 @@ def run18_model_input(monkeypatch) -> str:
                        "jobs": [{"job_id": job["job_id"], "excerpt_lines": job["excerpt_lines"]}]},
              "subjects": [{"id": t, "job_id": job["job_id"]} for t in job["failing_tests"]],
              "findings": run18_findings()}
-    context = asyncio.run(plain.project_context(state, None))
+    context = asyncio.run(plain.project_context(state, None, evidence))
     return summary_message(report_facts(run18_findings(), False), context)
 
 
@@ -403,3 +403,109 @@ def test_negated_words_do_not_contradict(text, classification):
 
 def test_and_or_and_fractions_are_not_file_names():
     assert plain.check_plain("Half (1/2) a cent and/or more is lost.", "Restore it.", "regression", "1 2") == []
+
+
+# ---------------------------------------------------------------- flaky: a raw assertion is rebuilt from the evidence
+
+RAW_FLAKY = (
+    "[1] What broke: The cart total with sales tax now comes out as 35.42 instead of 35.43. "
+    "What to do: Restore the old rounding.\n"
+    "[2] What broke: Expected True, got False. What to do: Run the tests again."
+)
+TIMING_LINE = ("The order confirmation sometimes takes too long to send, so the test sometimes fails. That points to a "
+               "timing problem, not a broken feature.")
+
+
+def test_a_raw_assertion_for_a_flaky_test_is_rebuilt_from_the_project_context(monkeypatch):
+    """Run #18: the model wrote only "Expected True, got False" for the flaky test. The comments above the test,
+    the called function's docstring and its delay/sleep/budget code explain it: a timing problem."""
+    evidence: dict = {}
+    model_input = run18_model_input(monkeypatch, evidence)
+    assert "Code under test: send_order_confirmation in shop/notifications.py" in model_input
+    assert "Timing and chance in that code: delay, random.uniform, time.sleep, DELIVERY_BUDGET_SECONDS" in model_input
+    assert "INTENTIONALLY FLAKY" in model_input  # the comment block right above the test function
+    assert evidence == {REAL_NOTIFY: {"test_name": "test_order_confirmation_is_delivered",
+                                      "function": "send_order_confirmation", "timing": True, "chance": True}}
+    summary, findings, notes = plain.read_answer(f"{SUMMARY}\n{plain.PLAIN_MARKER}\n{RAW_FLAKY}", run18_findings(),
+                                                 model_input, evidence)
+    assert findings[1]["plain_summary"] == {"what_broke": TIMING_LINE, "what_to_do": "Run the tests again.",
+                                            "source": "template"}
+    assert plain.check_plain(TIMING_LINE, "Run the tests again.", "flaky", model_input) == []
+    assert any(REAL_NOTIFY in n and "raw assertion" in n and "Expected True, got False." in n
+               and "project context" in n for n in notes), notes
+    # the regression's wording is untouched
+    assert findings[0]["plain_summary"] == {"what_broke": "The cart total with sales tax now comes out as 35.42 "
+                                                          "instead of 35.43.",
+                                            "what_to_do": "Restore the old rounding.", "source": "llm"}
+
+
+def test_the_regression_context_is_unchanged_by_the_flaky_evidence(monkeypatch):
+    block = run18_model_input(monkeypatch).split("[2] ", 1)[0]
+    assert "Code under test" not in block and "Timing and chance" not in block
+
+
+def test_a_raw_assertion_for_a_regression_is_kept(monkeypatch):
+    findings = run18_findings()
+    findings[0], findings[1] = {**findings[0]}, {**findings[1], "classification": "regression"}
+    text = f"{SUMMARY}\n{plain.PLAIN_MARKER}\n{RAW_FLAKY}"
+    _, out, _ = plain.read_answer(text, findings, run18_model_input(monkeypatch), {})
+    assert out[1]["plain_summary"] == {"what_broke": "Expected True, got False.", "what_to_do": "Run the tests again.",
+                                       "source": "llm"}
+
+
+def test_without_timing_or_chance_evidence_the_flaky_template_is_used():
+    findings = run18_findings()
+    text = "[1] What broke: The total is 35.42. What to do: Restore it.\n[2] What broke: assert False is True. " \
+           "What to do: Run the tests again."
+    out, notes = plain.plain_summaries(findings, text, "35.42", evidence={})
+    assert out[1]["plain_summary"] == {"what_broke": plain.TEMPLATES["flaky"][0], "what_to_do": "Run the tests again.",
+                                       "source": "template"}
+    assert any("rebuilt from the template" in n for n in notes)
+
+
+@pytest.mark.parametrize("text, raw", [
+    ("Expected True, got False.", True),
+    ("Expected: True; actual: False", True),
+    ("The test expected True but got False.", True),
+    ("**Expected `True`, got `False`.**", True),
+    ("It returned False instead of True.", True),
+    ("assert False is True", True),
+    ("send_order_confirmation(1001) returned False is True", True),
+    ("Expected 3, got 4.", True),
+    ("The confirmation sometimes arrives too late, so it got False instead of True.", False),
+    ("The order e-mail check failed once by chance; nothing in its code changed.", False),
+    ("It failed by chance: expected True, got False.", False),
+])
+def test_is_raw_assertion(text, raw):
+    assert plain.is_raw_assertion(text) is raw
+
+
+def test_flaky_line_wording():
+    timing = {"test_name": "test_order_confirmation_is_delivered", "function": "send_order_confirmation",
+              "timing": True, "chance": True}
+    assert plain.flaky_line(timing) == TIMING_LINE
+    assert plain.flaky_line({**timing, "function": "confirmation"}) == (
+        "The order confirmation sometimes takes too long, so the test sometimes fails. That points to a timing "
+        "problem, not a broken feature.")
+    assert plain.flaky_line({**timing, "function": None, "test_name": "test_mail"}).startswith(
+        "This check sometimes takes too long to finish,")
+    assert plain.flaky_line({**timing, "timing": False}) == (
+        "The order confirmation depends on chance, so the test sometimes fails. That points to chance, not a broken "
+        "feature.")
+    assert plain.flaky_line({**timing, "timing": False, "chance": False}) is None
+    assert plain.flaky_line(None) is None
+    for evidence in (timing, {**timing, "timing": False}):
+        assert plain.check_plain(plain.flaky_line(evidence), "Run the tests again.", "flaky", "") == []
+
+
+def test_the_rebuilt_flaky_line_goes_through_the_graph(store):
+    """End to end with the fakes: the harness's notifications code is random.random() > 0.3 (chance, no timing)."""
+    h = harness(f"{SUMMARY}\n{plain.PLAIN_MARKER}\n{RAW_FLAKY}")
+    inv_id = investigate(store, h)
+    assert h.script.roles().count("summary") == 1  # no extra call
+    texts = plain_of(store, inv_id)
+    assert texts[NOTIFY] == {"what_broke": "The order confirmation depends on chance, so the test sometimes fails. "
+                                           "That points to chance, not a broken feature.",
+                             "what_to_do": "Run the tests again.", "source": "template"}
+    assert texts[DEMO_CART]["source"] == "llm"
+    assert "Code under test: send_order_confirmation in shop/notifications.py" in summary_input(h)

@@ -504,8 +504,9 @@ def build_graph(deps: AgentDeps, checkpointer: Any = None):
         if findings and state.get("budget_limited"):
             notes.append("Template summary: the investigation is budget-limited, so no further AI calls are made.")
         elif findings:
+            evidence: dict[str, dict] = {}
             model_input = summary_message(report_facts(findings, state.get("budget_limited", False)),
-                                          await plain.project_context(state, deps))
+                                          await plain.project_context(state, deps, evidence))
             prompt = [SystemMessage(SUMMARY_SYSTEM_PROMPT), HumanMessage(model_input)]
             prompt_chars = _chars(prompt)
             estimate = b.estimate_tokens(prompt_chars, limits.max_output_tokens_summary)
@@ -529,7 +530,7 @@ def build_graph(deps: AgentDeps, checkpointer: Any = None):
                                                              LOWEST)
                         answer = retried if retried is not None else answer
             if answer is not None:
-                text, findings, answer_notes = plain.read_answer(answer, findings, model_input)
+                text, findings, answer_notes = plain.read_answer(answer, findings, model_input, evidence)
                 notes += answer_notes
                 if text:  # never an empty summary: otherwise the template above stays
                     summary, source = _cap_words(text, SUMMARY_MAX_WORDS), "llm"
