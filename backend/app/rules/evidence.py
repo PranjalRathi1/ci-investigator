@@ -7,6 +7,10 @@ recorded as "fetched by verifier". Every rule check is recorded as {rule, passed
 Rules v2 (per failing test; a failed job without test results is its own subject):
 - environment (high): the failed step ran before the tests (setup/install), OR the excerpt shows an
   install/setup error (pip resolution, ModuleNotFoundError while installing, registry/network, disk full).
+- environment (medium, only when the LLM proposed environment): dependency drift. Tests ran; the innermost
+  traceback frame is inside an installed package (site-packages, dist-packages, a Python installation), not a
+  repo file; no file changed since the last green run is linked to the test; the test was stable before the
+  window; no pass and fail on one commit (see dependency_drift).
 - A file is LINKED to the test when it is in the test's traceback, or the test file imports it directly
   or through other repo-local modules (read with ast, at most 3 imports deep), e.g.
   test_cart.py → shop/cart.py → shop/pricing.py.
@@ -45,7 +49,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
-from app.agent.schemas import Finding, LineRange, RuleCheck, SetupFix, TestDiagnosis
+from app.agent.schemas import DependencyDrift, Finding, LineRange, RuleCheck, SetupFix, TestDiagnosis
 from app.github.log_extract import REDACTED
 from app.mcp_server.schemas import check_relative_path
 
@@ -424,6 +428,116 @@ def environment_checks(facts: SubjectFacts) -> tuple[bool, list[RuleCheck]]:
     return before or match is not None, checks
 
 
+# A traceback frame: pytest's "path.py:123: in func" / "path.py:123: ValueError" (or "path.py:123 in func"),
+# or Python's 'File "path.py", line 123'.
+_FRAME = re.compile(r'^\s*(?:File "([^"]+\.py)", line \d+|([^\s"]+\.py):\d+(?::|\s+in\b))')
+_SITE_PACKAGES = re.compile(r"[/\\](?:site|dist)-packages[/\\]([A-Za-z_][\w-]*)", re.IGNORECASE)
+_STDLIB = re.compile(r"[/\\]lib[/\\]python\d+(?:\.\d+)?[/\\]([A-Za-z_][\w-]*)", re.IGNORECASE)
+_TOOLCACHE = re.compile(r"hostedtoolcache[/\\]", re.IGNORECASE)
+TEST_FRAMEWORKS = frozenset({"_pytest", "pytest", "pluggy", "unittest"})
+
+
+def traceback_frames(text: str | None) -> list[str]:
+    """File paths of the traceback's frames, outermost first (the last one raised)."""
+    out = []
+    for line in (text or "").splitlines():
+        match = _FRAME.match(line)
+        if match:
+            out.append(match.group(1) or match.group(2))
+    return out
+
+
+def installed_location(path: str) -> tuple[bool, str | None, bool]:
+    """(the path is in an installed package or a Python installation, the package or stdlib module name,
+    it is the standard library)."""
+    if match := _SITE_PACKAGES.search(path):
+        return True, match.group(1), False
+    if match := _STDLIB.search(path):
+        return True, match.group(1), True
+    return bool(_TOOLCACHE.search(path)), None, False
+
+
+@dataclass
+class Drift:
+    """Dependency drift: the error was raised inside an installed package and no project code linked to the
+    test changed since the last green run."""
+    holds: bool
+    check: RuleCheck
+    package: str | None = None
+    via: str | None = None  # the installed package that called it (the helper), if another one
+    stdlib: bool = False  # raised inside Python's standard library
+
+
+def dependency_drift(facts: SubjectFacts) -> Drift:
+    """Environment (medium) for a failure inside an installed package when ALL hold: tests ran in the failed
+    step; the innermost traceback frame is in site-packages / dist-packages / a Python installation, not a repo
+    file (nor the test framework, nor this repository's own package installed there); no file changed since the
+    last green run is linked to the test (the test file, a conftest.py, or a .py file in the traceback or its
+    imports); a last green run exists and the test passed 3+ runs in a row up to it; no pass and fail on one
+    commit."""
+    rule = "environment.installed_package_error"
+
+    def no(why: str) -> Drift:
+        return Drift(False, RuleCheck(rule=rule, passed=False, detail=why))
+
+    if facts.failed_before_tests is True or not facts.tests_ran:
+        return no("the tests did not run in the failed step")
+    frames = traceback_frames(facts.traceback_text)
+    if not frames:
+        return no("no traceback frame found for the test")
+    installed, package, stdlib = installed_location(frames[-1])
+    if not installed:
+        return no(f"the error was raised in {frames[-1]}, not inside an installed package")
+    if package is None:
+        return no(f"the error was raised in {frames[-1]}, but the package could not be named")
+    if package in TEST_FRAMEWORKS:
+        return no(f"the error was raised by the test framework ({package}), not by a library the tests use")
+    if package in _local_tops(known_repo_paths(facts))[0]:
+        return no(f"the error was raised inside {package}, which is this repository's own code")
+    via = None
+    for path in reversed(frames[:-1]):  # the nearest installed package that called it
+        found, name, _ = installed_location(path)
+        if not found:
+            break
+        if name and name != package and name not in TEST_FRAMEWORKS:
+            via = name
+            break
+
+    compare = facts.compare or {}
+    green = compare.get("last_green_run")
+    if green is None:
+        return no(compare.get("message") or "no green run before this one")
+    files = [f["filename"] for f in compare.get("files") or []]
+    total = (compare.get("window") or {}).get("files_changed")
+    if isinstance(total, int) and len(files) < total:
+        return no(f"only {len(files)} of the {total} files changed since the last green run are known")
+    for path in files:
+        if path == facts.test_file:
+            return no(f"the test file {path} changed since the last green run")
+        if posixpath.basename(path) == "conftest.py":
+            return no(f"{path} changed since the last green run (pytest loads it for the tests)")
+        link = link_of(facts, path) if path.endswith(".py") else None
+        if link:
+            return no(f"{path} changed since the last green run and is {link}")
+    if any(path.endswith(".py") for path in files) and (facts.imports is None or not facts.imports.complete):
+        return no("Python files changed since the last green run and the test's imports could not all be read")
+    stable, why = stable_before_window(facts.history, green)
+    if not stable:
+        return no(f"the test was not stable before the window: {why}")
+    pairs = [p for p in (facts.history or {}).get("same_sha_pass_and_fail") or [] if p.get("comparable")]
+    if pairs:
+        return no(f"the test passed and failed on {pairs[0]['sha'][:7]}")
+    where = f"Python's {package} module" if stdlib else package
+    detail = (f"raised inside {where}" + (f" (called from {via})" if via else "")
+              + "; no linked project code changed since the last green run")
+    return Drift(True, RuleCheck(rule=rule, passed=True, detail=detail), package, via, stdlib)
+
+
+def drift_recommendation(drift: Drift) -> str:
+    what = "the Python version" if drift.stdlib else drift.package
+    return f"Pin {what} to a version that worked" + (f", or upgrade the helper ({drift.via})" if drift.via else "") + "."
+
+
 DEPENDENCY_FILE = re.compile(r"(?:^|/)(?:requirements[\w.-]*\.txt|pyproject\.toml|setup\.cfg|Pipfile|"
                              r"Pipfile\.lock|poetry\.lock|package\.json)$")
 _SPECIFIER = r"(?:===|==|>=|<=|~=|!=|>|<)\s*[\w.*!+-]+"
@@ -751,6 +865,9 @@ def decide(facts: SubjectFacts, proposal: TestDiagnosis | None, *, owner: str, r
     flaky = flaky_checks(facts) if subject["kind"] == "test" else None
     if flaky:
         checks += flaky.checks
+    drift = dependency_drift(facts) if subject["kind"] == "test" and not is_env else None
+    if drift:
+        checks.append(drift.check)
     regression = veto = None
     if subject["kind"] == "test" and not is_env:
         regression, veto = evaluate_regression(facts, proposal)
@@ -809,8 +926,11 @@ def decide(facts: SubjectFacts, proposal: TestDiagnosis | None, *, owner: str, r
             adjusted = ("the history shows neither a pass and a fail on one commit nor an intermittent pattern of "
                         "failures unexplained by code changes with an unchanged test file")
     elif p == "environment":
-        final, confidence = "insufficient_evidence", None
-        adjusted = "no setup/install failure was found"
+        if drift and drift.holds:  # medium at most: the package's new behaviour is inferred, not shown
+            final, confidence = "environment", "medium"
+        else:
+            final, confidence = "insufficient_evidence", None
+            adjusted = "no setup/install failure was found" + (f", and {drift.check.detail}" if drift else "")
     else:
         final, confidence = "insufficient_evidence", None
     if regression is not None:  # the checks of the file that decided, else of the one evaluated
@@ -831,6 +951,10 @@ def decide(facts: SubjectFacts, proposal: TestDiagnosis | None, *, owner: str, r
         finding.setup_fix = setup
         if setup is not None:  # tell the user exactly what to change
             finding.recommended_action = setup.recommendation
+        elif drift and drift.holds:
+            finding.dependency_drift = DependencyDrift(package=drift.package, via=drift.via, stdlib=drift.stdlib,
+                                                       recommendation=drift_recommendation(drift))
+            finding.recommended_action = finding.dependency_drift.recommendation
     return finding
 
 

@@ -294,6 +294,45 @@ def test_environment_claim_without_setup_failure_is_insufficient():
     assert f.classification == "insufficient_evidence" and "no setup/install failure" in f.adjusted_reason
 
 
+SITE = "/opt/hostedtoolcache/Python/3.10.22/x64/lib/python3.10/site-packages"
+DRIFT_TRACEBACK = (f"tests/test_cart.py:7: \n{SITE}/trustme/__init__.py:412: in issue_cert\n"
+                   f"E       ValueError: general_names must be a non-empty list\n"
+                   f"{SITE}/cryptography/x509/extensions.py:1674: ValueError")
+
+
+def test_error_inside_an_installed_package_with_a_linked_change_is_not_environment():
+    """The traceback ends in site-packages, but shop/cart.py (imported by the test) changed since the last
+    green run: the drift rule never applies, and the regression rule keeps its precedence."""
+    f = judge(facts(traceback_text=DRIFT_TRACEBACK), proposal("environment"))
+    assert (f.classification, f.confidence, f.dependency_drift) == ("insufficient_evidence", None, None)
+    assert not check(f, "environment.installed_package_error")
+    assert "shop/cart.py changed since the last green run and is imported by the test" in f.adjusted_reason
+    f = judge(facts(traceback_text=DRIFT_TRACEBACK), proposal("regression", "shop/cart.py", SHA3))
+    assert (f.classification, f.confidence) == ("regression", "high")
+
+
+def test_error_inside_an_installed_package_with_no_linked_change_is_environment_medium():
+    f = judge(facts(traceback_text=DRIFT_TRACEBACK, compare=compare(files=("README.md",)),
+                    history=history(failures=[failure(SHA3)])), proposal("environment"))
+    assert (f.classification, f.confidence, f.adjusted_reason) == ("environment", "medium", None)
+    assert next(c.detail for c in f.rule_checks if c.rule == "environment.installed_package_error") == ("raised inside cryptography (called from trustme); no linked project code "
+                                       "changed since the last green run")
+    assert f.recommended_action == "Pin cryptography to a version that worked, or upgrade the helper (trustme)."
+    # never raised: without the AI's environment proposal the rule changes nothing
+    assert judge(facts(traceback_text=DRIFT_TRACEBACK, compare=compare(files=("README.md",))),
+                 None).classification == "insufficient_evidence"
+
+
+@pytest.mark.parametrize("traceback_text, why", [
+    ("tests/test_cart.py:7: AssertionError", "not inside an installed package"),
+    (f"{SITE}/_pytest/python.py:160: Failed", "test framework"),
+    (f"{SITE}/shop/cart.py:23: ValueError", "this repository's own code"),
+])
+def test_installed_package_rule_needs_a_third_party_frame_last(traceback_text, why):
+    f = judge(facts(traceback_text=traceback_text, compare=compare(files=("README.md",))), proposal("environment"))
+    assert f.classification == "insufficient_evidence" and why in f.adjusted_reason
+
+
 # ---------------------------------------------------------------- flaky
 
 def test_same_commit_pass_and_fail_is_flaky_high():

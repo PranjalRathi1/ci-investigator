@@ -141,6 +141,15 @@ class SetupFix(BaseModel):
     recommendation: str
 
 
+class DependencyDrift(BaseModel):
+    """For an environment failure raised inside an installed package while no project code linked to the test
+    changed (rules: environment.installed_package_error). From the traceback paths only; a recommendation."""
+    package: str  # the package (or standard-library module) that raised, e.g. "cryptography"
+    via: str | None = None  # the installed package that called it, e.g. "trustme"
+    stdlib: bool = False  # raised inside Python's standard library
+    recommendation: str
+
+
 class Finding(BaseModel):
     test_id: str
     kind: Literal["test", "job"]
@@ -161,6 +170,7 @@ class Finding(BaseModel):
     fetched_by_verifier: list[str] = []
     plain_summary: PlainSummary | None = None
     setup_fix: SetupFix | None = None  # environment only
+    dependency_drift: DependencyDrift | None = None  # environment only
 
 
 class Usage(BaseModel):

@@ -83,6 +83,9 @@ def propose(findings: list[dict], mode: str) -> dict:
 
 def _human_check(finding: dict) -> str:
     if finding["classification"] == "environment":
+        if (finding.get("dependency_drift") or {}).get("recommendation"):
+            return (f"{finding['test_id']}: a library the tests use changed, not the project's code. "
+                    f"{finding['dependency_drift']['recommendation']}")
         if (finding.get("setup_fix") or {}).get("recommendation"):
             return f"{finding['test_id']}: a setup problem, not a code problem. {finding['setup_fix']['recommendation']}"
         failed = next((c["detail"] for c in finding.get("rule_checks") or [] if c["rule"].startswith("environment.")

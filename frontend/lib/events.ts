@@ -444,6 +444,7 @@ export function collapseSummaryDeltas(events: InvestigationEvent[]): Investigati
 const RULE_LABELS: Record<string, string> = {
   "environment.failed_before_tests": "Failed before any test ran",
   "environment.setup_error_pattern": "Install/setup error in the log",
+  "environment.installed_package_error": "Error raised inside an installed package; project code unchanged",
   "flaky.test_history": "Test history available",
   "flaky.same_sha_pass_and_fail": "Passed and failed on the same commit",
   "flaky.unexplained_failures_on_2_or_more_commits": "Unexplained failures on 2 or more commits",

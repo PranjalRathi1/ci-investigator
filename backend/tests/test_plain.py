@@ -533,3 +533,18 @@ def test_environment_what_to_do_is_the_setup_diagnosis_instruction(what_to_do):
 def test_environment_without_a_setup_diagnosis_still_gets_an_instruction():
     (out,), _ = plain.plain_summaries([{"test_id": "job x", "classification": "environment"}], "", "")
     assert out["plain_summary"]["what_to_do"].startswith("Fix the setup step that failed")
+
+
+def test_a_downgraded_verdict_shows_the_ais_likely_cause_marked_unconfirmed():
+    finding = {"test_id": "tests/test_a.py::test_x", "kind": "test", "classification": "insufficient_evidence",
+               "proposed_classification": "environment",
+               "explanation": "The **error** comes from `cryptography` 1a2b3c4d, not from the project. More detail."}
+    (entry,), _ = plain.plain_summaries([finding], None, "", answered=False)
+    assert entry["plain_summary"]["what_broke"] == (
+        "There isn't enough information to say what went wrong. Likely cause (not confirmed by the rules): The error "
+        "comes from cryptography a commit, not from the project.")
+    # not downgraded (no AI proposal): the template alone
+    (entry,), _ = plain.plain_summaries([{**finding, "proposed_classification": None}], None, "", answered=False)
+    assert entry["plain_summary"]["what_broke"] == "There isn't enough information to say what went wrong."
+    assert plain.likely_cause(" ".join(["word"] * 40) + ".") == " ".join(["word"] * 30) + "…"
+

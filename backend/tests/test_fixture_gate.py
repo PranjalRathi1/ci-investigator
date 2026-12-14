@@ -15,7 +15,9 @@ from pathlib import Path
 
 import pytest
 
+from app.actions import policy
 from app.agent.graph import build_subjects
+from app.agent.plain import plain_summaries
 from app.agent.schemas import TestDiagnosis
 from app.rules.evidence import EvidenceSource, decide, gather_facts
 
@@ -99,6 +101,37 @@ def test_run14_flaky_and_the_run7_docstring_change_explains_nothing():
                                "changed (docstring only: behaviour-neutral)")
     passed, text = detail(notify, "flaky.failure_rate_5_to_60_percent")
     assert passed and text.startswith("unexplained failures on 4 of 14 commits (29%)")
+
+
+REQUESTS = Path(__file__).parent / "fixtures" / "constructed" / "psf_requests_47872146660.json"
+REQUESTS_TEST = "tests/test_requests.py::TestRequests::test_https_warnings"
+
+
+def test_psf_requests_dependency_drift_is_environment_medium_with_no_action():
+    """psf/requests run 47872146660 (constructed from its log lines): the fixture setup raised inside
+    cryptography, called from trustme; only a ruff pre-commit bump changed. The AI said environment and the
+    rules used to downgrade it (no install/setup failure). Now: environment, medium, no action, handover."""
+    (finding,) = check_fixture(REQUESTS)
+    assert (finding.test_id, finding.classification, finding.confidence) == (REQUESTS_TEST, "environment", "medium")
+    assert finding.adjusted_reason is None and finding.setup_fix is None
+    passed, text = detail(finding, "environment.installed_package_error")
+    assert passed and text == ("raised inside cryptography (called from trustme); no linked project code changed "
+                               "since the last green run")
+    assert not detail(finding, "environment.failed_before_tests")[0]
+    assert (finding.dependency_drift.package, finding.dependency_drift.via) == ("cryptography", "trustme")
+    assert finding.recommended_action == "Pin cryptography to a version that worked, or upgrade the helper (trustme)."
+
+    plan = policy.propose([finding.model_dump()], "actionable")
+    assert (plan["kind"], plan["executable"], plan["tests"]) == (None, False, [])
+    assert plan["human_check"] == [f"{REQUESTS_TEST}: a library the tests use changed, not the project's code. "
+                                   "Pin cryptography to a version that worked, or upgrade the helper (trustme)."]
+
+    (entry,), _notes = plain_summaries([finding.model_dump()], None, "", answered=False)
+    assert entry["plain_summary"] == {
+        "what_broke": "A library the tests use (cryptography, via trustme) behaves differently now; your code "
+                      "didn't change.",
+        "what_to_do": "Pin that library to a version that worked, or upgrade the helper (trustme).",
+        "source": "template"}
 
 
 def test_recorder_and_gate_work_together_offline(tmp_path, monkeypatch):

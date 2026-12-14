@@ -22,6 +22,10 @@
   "What broke" for a flaky test is only the raw assertion ("Expected True, got False"), it is rebuilt from those
   signals with a fixed sentence (flaky_line), e.g. "The order confirmation sometimes takes too long to send, …".
   No extra call; regression text is never touched.
+- Dependency drift (an environment finding with dependency_drift): both parts are built from the traceback's
+  package names ("A library the tests use (cryptography, via trustme) behaves differently now; …").
+- When the rules downgraded the AI's proposal to insufficient evidence, "What broke" adds the AI's reason,
+  shortened and marked "Likely cause (not confirmed by the rules)". No extra call.
 """
 
 import ast
@@ -484,6 +488,40 @@ def flaky_line(evidence: dict | None) -> str | None:
     return f"{lead}, so the test sometimes fails. That points to chance, not a broken feature."
 
 
+LIKELY_CAUSE_MAX_WORDS = 30
+_SHA = re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b")  # a commit hash (with a digit, not a word)
+
+
+def drift_plain(drift: dict) -> dict:
+    """What broke / what to do for dependency drift, from the package names in the traceback."""
+    via = f", via {drift['via']}" if drift.get("via") else ""
+    helper = f", or upgrade the helper ({drift['via']})" if drift.get("via") else ""
+    if drift.get("stdlib"):
+        return {"what_broke": f"Python itself (its {drift['package']} module{via}) behaves differently now; your code "
+                              "didn't change.",
+                "what_to_do": f"Pin Python to a version that worked{helper}.", "source": "template"}
+    return {"what_broke": f"A library the tests use ({drift['package']}{via}) behaves differently now; your code "
+                          "didn't change.",
+            "what_to_do": f"Pin that library to a version that worked{helper}.", "source": "template"}
+
+
+def likely_cause(explanation: str | None) -> str | None:
+    """The AI's reason in short: its first sentence, without markdown or commit hashes, at most
+    LIKELY_CAUSE_MAX_WORDS words."""
+    text = _squash(_EMPHASIS.sub("", (explanation or "").replace("`", "")))
+    text = _SHA.sub("a commit", text)
+    first = re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0].rstrip(".!?;: ")
+    words = first.split()
+    if len(words) > LIKELY_CAUSE_MAX_WORDS:
+        first = " ".join(words[:LIKELY_CAUSE_MAX_WORDS]).rstrip(",;:") + "…"
+    return first or None
+
+
+def _downgraded(finding: dict) -> bool:
+    return (finding["classification"] == "insufficient_evidence"
+            and finding.get("proposed_classification") not in (None, "insufficient_evidence"))
+
+
 def template_for(classification: str) -> dict:
     what_broke, what_to_do = TEMPLATES.get(classification, TEMPLATES["insufficient_evidence"])
     return {"what_broke": what_broke, "what_to_do": what_to_do, "source": "template"}
@@ -523,6 +561,14 @@ def plain_summaries(findings: list[dict], plain: str | None, model_input: str,
         elif answered:
             notes.append(f"Plain text for {finding['test_id']} is the template (rule: no plain part in the AI's "
                          "answer).")
+        cause = likely_cause(finding.get("explanation")) if _downgraded(finding) else None
+        if finding["classification"] == "environment" and finding.get("dependency_drift"):
+            entry = drift_plain(finding["dependency_drift"])
+            notes.append(f"Plain text for {finding['test_id']}: built from the packages in the traceback "
+                         "(dependency drift).")
+        elif cause:
+            entry = {**entry, "what_broke": f"{entry['what_broke'].rstrip()} Likely cause (not confirmed by the "
+                                            f"rules): {cause}."}
         recommendation = (finding.get("setup_fix") or {}).get("recommendation")
         if finding["classification"] == "environment" and recommendation and entry["what_to_do"] != recommendation:
             # the setup diagnosis says exactly what to change: the reader gets that, not a paraphrase of it
