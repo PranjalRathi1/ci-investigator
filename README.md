@@ -34,7 +34,7 @@ Open the [live app](https://ci-investigator.vercel.app) and click one of the thr
 - **Verdict:** **environment, medium confidence**, from the rule "error raised inside an installed package; project code unchanged". The rule detail reads "raised inside cryptography (called from trustme)".
 - **Action:** the bump commit was not blamed, and no fix or re-run was offered. The run was handed over with: *"Pin cryptography to a version that worked, or upgrade the helper (trustme)."*
 - **Cost:** ~11.7k tokens, ~$0.0010.
-- **Robustness:** GitHub API errors during the run (a network error and 404s) were handled without failing the investigation.
+- **Robustness:** GitHub API errors (a network error and 404s) across investigations of this run were handled without failing.
 
 ## How it works
 
@@ -191,8 +191,7 @@ Deployment steps are in [DEPLOY.md](DEPLOY.md).
 - **MCP SDK pinned to 1.30** because langchain-mcp-adapters requires `mcp<2`.
 - **Repeated failed tool calls:** when the agent repeats a call that failed, it is answered "same call as before" rather than retried. The evidence gate fetches independently.
 - **Import-resolver 404s:** the resolver may try to fetch imported names that are not local files. These 404s are harmless.
-- **Not yet built:** linking each failing test to its assertion line, and hiding Retry for errors that cannot succeed (e.g. expired logs).
-- **Gate latency:** a 22 s pause in one live run was not traced request by request. The waits found by timing the gate with injected latency were removed.
+- **Future work:** linking each failing test to its assertion line, and hiding Retry for errors that cannot succeed (e.g. expired logs).
 
 ## How I used AI tools
 
@@ -204,7 +203,7 @@ Deployment steps are in [DEPLOY.md](DEPLOY.md).
 
 1. **The event stream never closed.**
    - *Problem:* only completed/failed/stopped counted as terminal, so the SSE stream kept polling.
-   - *Found:* during the first end-to-end local run, when the run paused for approval and the stream never closed.
+   - *Found:* during the first end-to-end local run, once a run reached the interrupted status the stream never closed.
    - *Fix:* the stream ends cleanly on `interrupted` (the UI then offers Resume), and a reconnecting client resumes from `Last-Event-ID`.
 2. **The summary was empty.**
    - *Problem:* `gpt-6-luna`'s hidden reasoning used the summary's whole output budget. The answer was `""` with finish_reason `length`.
